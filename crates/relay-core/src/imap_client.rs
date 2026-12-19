@@ -215,10 +215,12 @@ fn sync_folder_with_session(
     }
 
     let mut delta = FolderSyncDelta::default();
+    let mut all_server_uids: Option<Vec<u32>> = None;
     let uids_to_fetch: Vec<u32> = if last_uid == 0 {
         let all = session.uid_search("ALL")?;
         let mut sorted: Vec<u32> = all.into_iter().collect();
         sorted.sort_unstable();
+        all_server_uids = Some(sorted.clone());
         if sorted.len() > initial_limit {
             sorted.split_off(sorted.len() - initial_limit)
         } else {
@@ -291,6 +293,10 @@ fn sync_folder_with_session(
             delta.new_message_ids.push(msg_id);
             delta.new_messages += 1;
         }
+    }
+
+    if let Some(ref server_uids) = all_server_uids {
+        db.retain_folder_uids(&folder.id, server_uids)?;
     }
 
     // Reconcile flags for the 100 most recent local messages.

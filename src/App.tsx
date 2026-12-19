@@ -85,6 +85,10 @@ export function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastSeq = useRef(0);
+  const messageFetchSeqRef = useRef(0);
+  const refreshMessagesRef = useRef<() => Promise<void>>(async () => {});
+  const refreshMetadataRef = useRef<() => Promise<void>>(async () => {});
+  const syncingFoldersRef = useRef<Set<string>>(new Set());
 
   const pushToast = useCallback((text: string) => {
     const id = ++toastSeq.current;
@@ -131,7 +135,10 @@ export function App() {
   }, [pushToast]);
 
   const refreshMessages = useCallback(async () => {
+    const seq = ++messageFetchSeqRef.current;
+
     if (selectedView.kind === "drafts") {
+      setLoadingMessages(false);
       try {
         setDrafts(await api.listDrafts());
       } catch (e) {
@@ -163,15 +170,27 @@ export function App() {
           limit: 100,
         });
       }
+      if (seq !== messageFetchSeqRef.current) return;
       setMessages(list);
     } catch (e) {
+      if (seq !== messageFetchSeqRef.current) return;
       pushToast(`Failed loading messages: ${e}`);
     } finally {
-      setLoadingMessages(false);
+      if (seq === messageFetchSeqRef.current) {
+        setLoadingMessages(false);
+      }
     }
   }, [selectedView, debouncedQuery, filterMode, pushToast]);
 
-  // Initial load & Tauri event listeners
+  useEffect(() => {
+    refreshMetadataRef.current = refreshMetadata;
+  }, [refreshMetadata]);
+
+  useEffect(() => {
+    refreshMessagesRef.current = refreshMessages;
+  }, [refreshMessages]);
+
+  // Initial load & Tauri event listeners (subscribe once on mount)
   useEffect(() => {
     Promise.all([api.getAppInfo(), api.getSettings(), api.getUpdateStatus()])
       .then(([info, cfg, upd]) => {
@@ -181,7 +200,7 @@ export function App() {
       })
       .catch(() => {});
 
-    refreshMetadata();
+    refreshMetadataRef.current();
 
     let unlistenUpdate: (() => void) | undefined;
     let unlistenSync: (() => void) | undefined;
@@ -197,8 +216,8 @@ export function App() {
 
     api
       .onSyncComplete((report) => {
-        refreshMetadata();
-        refreshMessages();
+        refreshMetadataRef.current();
+        refreshMessagesRef.current();
         if (report.total_new_messages > 0) {
           pushToast(`Synced ${report.total_new_messages} new message(s)`);
         }
@@ -211,7 +230,7 @@ export function App() {
       unlistenUpdate?.();
       unlistenSync?.();
     };
-  }, [refreshMetadata, refreshMessages, pushToast]);
+  }, [pushToast]);
 
   useEffect(() => {
     refreshMessages();
@@ -478,14 +497,23 @@ export function App() {
             setAiSummary(null);
             if (v.kind === "folder" && v.accountId && v.folderId && v.folderRole === "custom") {
               const target = folders.find((f) => f.id === v.folderId);
-              if (target && target.last_synced_uid === 0) {
+              if (
+                target &&
+                target.last_synced_uid === 0 &&
+                !syncingFoldersRef.current.has(target.id)
+              ) {
+                const targetId = target.id;
+                syncingFoldersRef.current.add(targetId);
                 api
                   .syncAccount(v.accountId, target.remote_name)
                   .then(() => {
-                    refreshMetadata();
-                    refreshMessages();
+                    refreshMetadataRef.current();
+                    refreshMessagesRef.current();
                   })
-                  .catch(() => {});
+                  .catch(() => {})
+                  .finally(() => {
+                    syncingFoldersRef.current.delete(targetId);
+                  });
               }
             }
           }}
@@ -654,8 +682,8 @@ export function App() {
             setAccountModalProvider("gmail");
           }}
           onAccountsChanged={() => {
-            refreshMetadata();
-            refreshMessages();
+            refreshMetadataRef.current();
+            refreshMessagesRef.current();
           }}
           onCheckUpdate={handleCheckUpdate}
           onInstallUpdate={handleInstallUpdate}
@@ -668,8 +696,8 @@ export function App() {
         defaultModel={settings.agy_default_model}
         onClose={() => setShowAiDrawer(false)}
         onMailboxChanged={() => {
-          refreshMetadata();
-          refreshMessages();
+          refreshMetadataRef.current();
+          refreshMessagesRef.current();
         }}
       />
 

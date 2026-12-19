@@ -5,6 +5,13 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-19
+
+### Fixed
+- Fixed a stale `refreshMessages` closure during on-demand custom folder sync that caused emails in newly selected folders (such as `News & Entertainment` or `Gaming & Deals`) to vanish or be replaced by messages from a previously viewed folder a few seconds after clicking.
+- Added a monotonic request sequence guard in `refreshMessages`, deduplicated concurrent custom-folder sync triggers, and fixed the startup/Tauri-event `useEffect` so it runs once on mount instead of re-subscribing on every folder click or search keystroke.
+- Reconciled leftover synthetic local UIDs against the server's authoritative UID list on initial folder sync (`retain_folder_uids`) so moving emails into unsynced folders never leaves phantom or duplicate entries behind.
+
 ## [0.1.6] - 2026-12-19
 
 ### Fixed

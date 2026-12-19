@@ -614,6 +614,31 @@ impl Database {
         Ok(())
     }
 
+    pub fn retain_folder_uids(&self, folder_id: &str, valid_uids: &[u32]) -> Result<usize> {
+        let conn = self.lock();
+        if valid_uids.is_empty() {
+            return Ok(conn.execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?);
+        }
+        let valid: std::collections::HashSet<i64> = valid_uids.iter().map(|&u| u as i64).collect();
+        let mut stmt = conn.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1")?;
+        let rows = stmt.query_map(params![folder_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut to_delete = Vec::new();
+        for row in rows {
+            let (id, uid) = row?;
+            if !valid.contains(&uid) {
+                to_delete.push(id);
+            }
+        }
+        drop(stmt);
+        let mut deleted = 0usize;
+        for id in to_delete {
+            deleted += conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+        }
+        Ok(deleted)
+    }
+
     // ---------------------------------------------------------------------
     // Messages
     // ---------------------------------------------------------------------
@@ -1870,5 +1895,54 @@ mod tests {
         assert!(db
             .delete_empty_folder_by_remote_name(&acc.id, "Tech &- AI")
             .unwrap());
+    }
+
+    #[test]
+    fn retains_only_authoritative_folder_uids() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = sample_account();
+        db.insert_account(&acc).unwrap();
+        let folder = db
+            .upsert_folder(&acc.id, "News &- Entertainment", "News & Entertainment", FolderRole::Custom, "/")
+            .unwrap();
+
+        let make_msg = |uid: u32, subject: &str| UpsertMessageInput {
+            account_id: acc.id.clone(),
+            folder_id: folder.id.clone(),
+            uid,
+            message_id_header: None,
+            thread_id: format!("t-{uid}"),
+            subject: subject.to_string(),
+            from_name: "Sender".to_string(),
+            from_email: "sender@example.com".to_string(),
+            to_addrs: vec!["me@yahoo.com".to_string()],
+            cc_addrs: vec![],
+            reply_to: None,
+            in_reply_to: None,
+            references_header: None,
+            date_ts: uid as i64,
+            date_iso: "2026-12-19T00:00:00Z".to_string(),
+            snippet: subject.to_string(),
+            body_text: subject.to_string(),
+            body_html: None,
+            is_read: false,
+            is_starred: false,
+            is_answered: false,
+            size_bytes: 10,
+            attachments: vec![],
+        };
+
+        db.upsert_message_with_attachments(&make_msg(1, "real-1")).unwrap();
+        db.upsert_message_with_attachments(&make_msg(2, "phantom-2")).unwrap();
+        db.upsert_message_with_attachments(&make_msg(5, "real-5")).unwrap();
+
+        let deleted = db.retain_folder_uids(&folder.id, &[1, 5, 9]).unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = db.recent_uids_in_folder(&folder.id, 10).unwrap();
+        assert_eq!(remaining, vec![5, 1]);
+
+        let cleared = db.retain_folder_uids(&folder.id, &[]).unwrap();
+        assert_eq!(cleared, 2);
+        assert!(db.recent_uids_in_folder(&folder.id, 10).unwrap().is_empty());
     }
 }
