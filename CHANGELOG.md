@@ -5,6 +5,17 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-19
+
+### Added
+- Lightweight GFM Markdown viewer (`marked` + `DOMPurify`) with external browser link handling for **Summary (via agy)** and the **Ask agy** drawer.
+
+### Changed
+- Made AI summary cards scrollable (`max-height: 38vh`) and increased `summarize_message_with_agy` input cap from 6,000 to 24,000 characters so long newsletters summarize cleanly without mid-sentence truncation.
+
+### Fixed
+- Fixed **Ask agy** returning `(No response returned by agy)` when calling Relay MCP tools in headless mode: Relay now passes a session-scoped `--settings` permission allowlist for `mcp(relay/*)` (keeping shell, file, and web tools restricted), uses `--output-format json` with `--disable-slash-commands`, and surfaces `agy` status/error and `stderr` diagnostics instead of silent empty output.
+
 ## [0.1.3] - 2026-12-19
 
 ### Added

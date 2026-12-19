@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Send, Sparkles, X } from "lucide-react";
 import { api } from "../api/tauri";
+import { MarkdownView } from "./MarkdownView";
 
 interface AiDrawerProps {
   defaultModel: string | null;
@@ -25,6 +26,7 @@ export function AiDrawer({ defaultModel, onClose }: AiDrawerProps) {
     setPrompt(trimmed);
     setBusy(true);
     setError(null);
+    setResponse(null);
     try {
       const reply = await api.askAgy(trimmed);
       setResponse(reply || "(No response returned by agy)");
@@ -106,7 +108,11 @@ export function AiDrawer({ defaultModel, onClose }: AiDrawerProps) {
         </div>
 
         {error && <div className="callout callout-error">{error}</div>}
-        {response && <div className="drawer-response">{response}</div>}
+        {response && (
+          <div className="drawer-response">
+            <MarkdownView content={response} />
+          </div>
+        )}
       </div>
     </div>
   );

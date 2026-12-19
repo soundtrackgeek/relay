@@ -148,7 +148,9 @@ agy -p "Search my Relay inbox for recent invoices and summarize amounts and due 
 relay-cli ask "Which unread emails need a reply?"
 ```
 
-You can also click **Ask agy**, **Summarize**, or **Draft Reply** directly inside the Relay desktop app.
+You can also click **Ask agy**, **Summarize**, or **Draft Reply** directly inside the Relay desktop app (responses render formatted GFM Markdown with clickable links opening in your browser).
+
+> **Headless MCP permissions**: Relay's built-in **Ask agy** and `relay-cli ask` automatically pass a session-only `--settings` permission grant scoped strictly to `mcp(relay/*)` (keeping shell, file, and web tools restricted). If you run `agy -p` directly in a terminal, prefer `relay-cli ask` or add `"mcp(relay/*)"` under `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
 
 Relay's built-in **Ask agy**, **Summarize**, **Draft Reply**, and `relay-cli ask` default to **`gemini-helium`** (`--model gemini-helium`). You can switch Helium thinking levels (`gemini-helium-low`, `-medium`, `-high`, `-xhigh`), enter another model ID, or fall back to your `agy` CLI default in **Settings → AI & MCP** or via:
 

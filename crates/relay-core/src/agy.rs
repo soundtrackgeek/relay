@@ -1,7 +1,20 @@
 use crate::error::{RelayError, Result};
 use crate::models::AgyStatus;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+const AGY_SESSION_SETTINGS: &str =
+    r#"{"toolPermission":"request-review","permissions":{"allow":["mcp(relay/*)"]}}"#;
+
+#[derive(Debug, serde::Deserialize)]
+struct AgyJsonEnvelope {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    error: String,
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -219,7 +232,16 @@ pub fn ask_agy(
     })?;
 
     let mut cmd = new_command(&agy_bin);
-    cmd.args(["-p", prompt, "--output-format", "text"]);
+    cmd.stdin(Stdio::null());
+    cmd.args([
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--settings",
+        AGY_SESSION_SETTINGS,
+    ]);
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
@@ -228,16 +250,172 @@ pub fn ask_agy(
         .output()
         .map_err(|e| RelayError::ExternalTool(format!("Failed to run agy: {e}")))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
-    if !output.status.success() {
+    parse_agy_output(output.status.code(), output.status.success(), &stdout, &stderr)
+}
+
+fn parse_json_envelope(stdout_trimmed: &str) -> Option<AgyJsonEnvelope> {
+    if let Ok(env) = serde_json::from_str::<AgyJsonEnvelope>(stdout_trimmed) {
+        return Some(env);
+    }
+    stdout_trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(|line| serde_json::from_str::<AgyJsonEnvelope>(line).ok())
+}
+
+fn parse_agy_output(
+    exit_code: Option<i32>,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String> {
+    let stdout_trimmed = stdout.trim();
+    let stderr_trimmed = stderr.trim();
+
+    if let Some(env) = parse_json_envelope(stdout_trimmed) {
+        let status = env.status.trim();
+        let response = env.response.trim();
+        let error = env.error.trim();
+
+        if success && status.eq_ignore_ascii_case("SUCCESS") {
+            if !response.is_empty() {
+                return Ok(response.to_string());
+            }
+            let detail = if !error.is_empty() {
+                error
+            } else if !stderr_trimmed.is_empty() {
+                stderr_trimmed
+            } else {
+                "agy completed without returning a response."
+            };
+            return Err(RelayError::ExternalTool(format!(
+                "agy returned no response: {detail}"
+            )));
+        }
+
+        let detail = if !error.is_empty() {
+            error
+        } else if !stderr_trimmed.is_empty() {
+            stderr_trimmed
+        } else if !response.is_empty() {
+            response
+        } else {
+            "No diagnostic output."
+        };
+
+        let mut msg = String::from("agy failed");
+        if !status.is_empty() {
+            msg.push_str(&format!(" (status {status}"));
+            if !success || detail == "No diagnostic output." {
+                msg.push_str(&format!(", exit {exit_code:?}"));
+            }
+            msg.push(')');
+        } else if !success || detail == "No diagnostic output." {
+            msg.push_str(&format!(" (exit {exit_code:?})"));
+        }
+        msg.push_str(&format!(": {detail}"));
+        return Err(RelayError::ExternalTool(msg));
+    }
+
+    if !success {
         return Err(RelayError::ExternalTool(format!(
-            "agy returned exit status {:?}: {}",
-            output.status.code(),
-            if !stderr.is_empty() { stderr } else { stdout }
+            "agy returned exit status {exit_code:?}: {}",
+            if !stderr_trimmed.is_empty() {
+                stderr_trimmed
+            } else {
+                stdout_trimmed
+            }
         )));
     }
 
-    Ok(stdout)
+    if !stdout_trimmed.is_empty() {
+        return Ok(stdout_trimmed.to_string());
+    }
+
+    if !stderr_trimmed.is_empty() {
+        return Err(RelayError::ExternalTool(format!(
+            "agy returned no response. Diagnostics:\n{stderr_trimmed}"
+        )));
+    }
+
+    Err(RelayError::ExternalTool(
+        "agy returned an empty response. Make sure you are signed in to agy (`agy login --status`) and Relay MCP is registered."
+            .to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_agy_output;
+
+    #[test]
+    fn parses_success_json_envelope() {
+        let stdout = r#"{"conversation_id":"abc","status":"SUCCESS","response":"  Hello from agy!\n  "}"#;
+        let result = parse_agy_output(Some(0), true, stdout, "").unwrap();
+        assert_eq!(result, "Hello from agy!");
+    }
+
+    #[test]
+    fn surfaces_canceled_json_envelope_with_exit_zero_and_stderr() {
+        let stdout = r#"{"status":"CANCELED","response":"","error":""}"#;
+        let stderr = "permission check failed for mcp \"relay/list_folders\"";
+        let err = parse_agy_output(Some(0), true, stdout, stderr)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CANCELED"), "unexpected error: {err}");
+        assert!(err.contains("list_folders"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extracts_error_from_error_json_envelope() {
+        let stdout = r#"{"status":"ERROR","response":"","error":"invalid model selection"}"#;
+        let err = parse_agy_output(Some(1), false, stdout, "noisy stderr")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ERROR"), "unexpected error: {err}");
+        assert!(
+            err.contains("invalid model selection"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_success_json_envelope_with_empty_response_and_stderr() {
+        let stdout = r#"{"status":"SUCCESS","response":"   "}"#;
+        let stderr = "soft-denied tool call";
+        let err = parse_agy_output(Some(0), true, stdout, stderr)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("soft-denied tool call"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_plain_text_stdout_on_success() {
+        let result = parse_agy_output(Some(0), true, "Plain text answer\n", "").unwrap();
+        assert_eq!(result, "Plain text answer");
+    }
+
+    #[test]
+    fn rejects_empty_stdout_with_exit_zero_and_stderr() {
+        let err = parse_agy_output(Some(0), true, "", "auth expired")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("auth expired"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_completely_empty_output_with_exit_zero() {
+        let err = parse_agy_output(Some(0), true, "   \n", "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("agy login --status"), "unexpected error: {err}");
+    }
 }

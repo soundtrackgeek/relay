@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import type { MessageDetail } from "../types/relay";
+import { MarkdownView } from "./MarkdownView";
 import {
   avatarColorFor,
   formatBytes,
@@ -275,7 +276,7 @@ export function MessageDetailPane({
               <X size={13} />
             </button>
           </div>
-          {aiSummary}
+          <MarkdownView content={aiSummary} />
         </div>
       )}
 

@@ -460,7 +460,7 @@ pub async fn summarize_message_with_agy(
         .engine
         .get_message(&message_id)
         .map_err(|e| e.to_string())?;
-    let body_excerpt: String = msg.body_text.chars().take(6000).collect();
+    let body_excerpt: String = msg.body_text.chars().take(24000).collect();
     let prompt = format!(
         "Summarize this email concisely with bullet points for key facts, deadlines, and suggested action items:\n\nFrom: {} <{}>\nTo: {}\nSubject: {}\nDate: {}\n\n{}",
         msg.summary.from_name,
@@ -487,7 +487,7 @@ pub async fn draft_reply_with_agy(
         .engine
         .get_message(&message_id)
         .map_err(|e| e.to_string())?;
-    let body_excerpt: String = msg.body_text.chars().take(6000).collect();
+    let body_excerpt: String = msg.body_text.chars().take(24000).collect();
     let guidance = instructions
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Be polite, clear, and concise.".to_string());
