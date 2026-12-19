@@ -26,4 +26,4 @@ reqwest.workspace = true
 chrono.workspace = true
 semver = "1"
 url = "2"
-dirs = "6"
+dirs.workspace = true

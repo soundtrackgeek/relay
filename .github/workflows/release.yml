@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag override (e.g. v0.1.0). Defaults to v<version> from Cargo/package.json.'
+        description: 'Release tag override (e.g. v0.1.1). Defaults to v<version> from Cargo/package.json.'
         required: false
         type: string
       draft:
@@ -24,10 +24,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -37,6 +37,15 @@ jobs:
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "relay-release"
+          add-job-id-key: false
+
+      - name: Cache Tauri Windows bundler tools
+        uses: actions/cache@v6
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-tools-windows-v1
 
       - name: Install frontend dependencies
         run: npm ci
