@@ -5,6 +5,18 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-19
+
+### Added
+- Multi-turn **Ask agy** chat drawer with persistent conversation context (`--conversation`), live streaming tool-call progress and elapsed timer (`--output-format stream-json`), streaming Markdown output, **Stop** button to cancel running `agy` calls, **New chat** reset, persistent history across drawer hide/reopen, and automatic mailbox/folder/rules refresh after mutating MCP actions.
+
+### Changed
+- **Batched IMAP rule execution**: `run_rules` and sync-time rules now reuse a single IMAP session per account, create missing folders once, batch `UID COPY` / `UID STORE` in chunks of 50 UIDs (with per-UID fallback on error), and issue a single `EXPUNGE` per source folder.
+
+### Fixed
+- Eliminated 3-minute `run_rules` timeouts caused by opening sequential per-message IMAP sessions without socket timeouts; added 20s TCP connect and 45s read/write I/O timeouts in `imap_client`.
+- Made `relay-cli mcp` handle network/IMAP tool calls concurrently (using cancel-safe `lines()` streaming) so slow `run_rules`/`sync_mail` calls no longer block fast local queries like `list_accounts`, `list_rules`, or `dry_run` previews.
+
 ## [0.1.4] - 2026-12-19
 
 ### Added

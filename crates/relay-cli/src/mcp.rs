@@ -17,47 +17,116 @@ pub async fn run_mcp_stdio(engine: Arc<RelayEngine>) -> Result<()> {
     run_mcp_server(engine, stdin, stdout).await
 }
 
+fn is_long_running_request(msg: &Value) -> bool {
+    if msg.get("id").is_none() {
+        return false;
+    }
+    if msg.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+        return false;
+    }
+    let Some(params) = msg.get("params") else {
+        return false;
+    };
+    let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match tool_name {
+        "sync_mail" | "send_email" | "create_folder" | "rename_folder" | "delete_folder"
+        | "move_message" | "archive_message" | "delete_message" | "mark_message" => true,
+        "run_rules" => {
+            let dry_run = params
+                .get("arguments")
+                .and_then(|a| a.get("dry_run"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            !dry_run
+        }
+        _ => false,
+    }
+}
+
 pub async fn run_mcp_server<R, W>(
     engine: Arc<RelayEngine>,
-    mut reader: R,
+    reader: R,
     mut writer: W,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut line = String::new();
+    let mut lines = reader.lines();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<Value>>();
+    let mut in_flight: usize = 0;
+
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line).await?;
-        if bytes == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("Parse error: {e}")
+        tokio::select! {
+            maybe_resp = rx.recv(), if in_flight > 0 => {
+                match maybe_resp {
+                    Some(Some(resp)) => {
+                        in_flight -= 1;
+                        write_json_line(&mut writer, &resp).await?;
                     }
-                });
-                write_json_line(&mut writer, &err_resp).await?;
-                continue;
+                    Some(None) => {
+                        in_flight -= 1;
+                    }
+                    None => {
+                        in_flight = 0;
+                    }
+                }
             }
-        };
+            line_res = lines.next_line() => {
+                let Some(line) = line_res? else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
 
-        if let Some(response) = handle_jsonrpc_message(&engine, &msg).await {
-            write_json_line(&mut writer, &response).await?;
+                let msg: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32700,
+                                "message": format!("Parse error: {e}")
+                            }
+                        });
+                        write_json_line(&mut writer, &err_resp).await?;
+                        continue;
+                    }
+                };
+
+                if is_long_running_request(&msg) {
+                    in_flight += 1;
+                    let eng = engine.clone();
+                    let tx_clone = tx.clone();
+                    tokio::spawn(async move {
+                        let resp = handle_jsonrpc_message(&eng, &msg).await;
+                        let _ = tx_clone.send(resp);
+                    });
+                } else if let Some(response) = handle_jsonrpc_message(&engine, &msg).await {
+                    write_json_line(&mut writer, &response).await?;
+                }
+            }
         }
     }
+
+    while in_flight > 0 {
+        match rx.recv().await {
+            Some(Some(resp)) => {
+                in_flight -= 1;
+                write_json_line(&mut writer, &resp).await?;
+            }
+            Some(None) => {
+                in_flight -= 1;
+            }
+            None => break,
+        }
+    }
+
     Ok(())
 }
 
@@ -1386,62 +1455,68 @@ mod tests {
         let responses = send_lines(engine.clone(), &reqs).await;
         // notifications/initialized must NOT emit a response
         assert_eq!(responses.len(), 14);
+        let by_id = |id: i64| -> &Value {
+            responses
+                .iter()
+                .find(|r| r["id"].as_i64() == Some(id))
+                .unwrap_or_else(|| panic!("missing response for id {id}"))
+        };
 
-        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 23);
-        assert_eq!(responses[2]["result"]["isError"], false);
-        assert!(responses[2]["result"]["content"][0]["text"]
+        assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(by_id(3)["result"]["isError"], false);
+        assert!(by_id(3)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("user@gmail.com"));
-        assert!(responses[3]["result"]["content"][0]["text"]
+        assert!(by_id(4)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Welcome to Relay"));
         // read_message strips html by default
-        assert!(responses[4]["result"]["content"][0]["text"]
+        assert!(by_id(5)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("\"body_html\": null"));
         // create_draft succeeds
-        assert_eq!(responses[5]["result"]["isError"], false);
+        assert_eq!(by_id(6)["result"]["isError"], false);
         // send_email is blocked by default safety guard
-        assert_eq!(responses[6]["result"]["isError"], true);
-        assert!(responses[6]["result"]["content"][0]["text"]
+        assert_eq!(by_id(7)["result"]["isError"], true);
+        assert!(by_id(7)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("disabled for safety"));
         // resources/read returns stats
-        assert!(responses[7]["result"]["contents"][0]["text"]
+        assert!(by_id(8)["result"]["contents"][0]["text"]
             .as_str()
             .unwrap()
             .contains("\"total_messages\": 1"));
         // prompts/get returns briefing messages
-        assert_eq!(responses[8]["result"]["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(by_id(9)["result"]["messages"].as_array().unwrap().len(), 1);
         // delete_folder is blocked by default safety guard
-        assert_eq!(responses[9]["result"]["isError"], true);
-        assert!(responses[9]["result"]["content"][0]["text"]
+        assert_eq!(by_id(10)["result"]["isError"], true);
+        assert!(by_id(10)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("disabled for safety"));
         // create_rule succeeds and dry_run run_rules matches the seeded Welcome email
-        assert_eq!(responses[10]["result"]["isError"], false);
+        assert_eq!(by_id(11)["result"]["isError"], false);
         let created_rule: Value =
-            serde_json::from_str(responses[10]["result"]["content"][0]["text"].as_str().unwrap())
+            serde_json::from_str(by_id(11)["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         let rule_id = created_rule["id"].as_str().unwrap().to_string();
-        assert_eq!(responses[11]["result"]["isError"], false);
-        assert!(responses[11]["result"]["content"][0]["text"]
+        assert_eq!(by_id(12)["result"]["isError"], false);
+        assert!(by_id(12)["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("move_to_folder:Onboarding"));
         // resources/read relay://rules includes the created rule
-        assert!(responses[12]["result"]["contents"][0]["text"]
+        assert!(by_id(13)["result"]["contents"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Welcome Rule"));
         // unknown method returns -32601
-        assert_eq!(responses[13]["error"]["code"], -32601);
+        assert_eq!(by_id(14)["error"]["code"], -32601);
 
         // Also test update_rule & delete_rule round-trip
         let follow_up = vec![
@@ -1461,5 +1536,46 @@ mod tests {
             .contains("\"deleted\": true"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn classifies_long_running_mcp_requests() {
+        use super::is_long_running_request;
+
+        assert!(is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "run_rules", "arguments": { "dry_run": false } }
+        })));
+        assert!(is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "run_rules", "arguments": {} }
+        })));
+        assert!(!is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "run_rules", "arguments": { "dry_run": true } }
+        })));
+        assert!(!is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_accounts", "arguments": {} }
+        })));
+        assert!(is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "sync_mail", "arguments": {} }
+        })));
+        assert!(!is_long_running_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": { "name": "sync_mail", "arguments": {} }
+        })));
     }
 }

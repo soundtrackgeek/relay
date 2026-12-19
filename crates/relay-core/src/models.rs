@@ -556,3 +556,37 @@ impl Default for AppSettings {
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgyChatReply {
+    pub conversation_id: Option<String>,
+    pub response: String,
+    pub duration_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgyStreamEvent {
+    Status {
+        request_id: String,
+        message: String,
+    },
+    Init {
+        request_id: String,
+        conversation_id: String,
+        model: Option<String>,
+    },
+    ToolUpdate {
+        request_id: String,
+        step_index: u64,
+        state: String,
+        tool_name: String,
+        label: String,
+        duration_seconds: Option<f64>,
+        error: Option<String>,
+    },
+    TextDelta {
+        request_id: String,
+        delta: String,
+    },
+}

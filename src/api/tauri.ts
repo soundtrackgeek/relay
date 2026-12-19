@@ -5,7 +5,9 @@ import type {
   Account,
   AccountSyncResult,
   AccountWithStats,
+  AgyChatReply,
   AgyStatus,
+  AgyStreamEvent,
   AppInfo,
   AppSettings,
   CreateRuleInput,
@@ -138,6 +140,20 @@ export const api = {
   registerAgyMcp: () => invoke<string>("register_agy_mcp"),
   askAgy: (prompt: string, model?: string) =>
     invoke<string>("ask_agy", { prompt, model: model || null }),
+  askAgyChat: (
+    requestId: string,
+    prompt: string,
+    conversationId?: string | null,
+    model?: string | null,
+  ) =>
+    invoke<AgyChatReply>("ask_agy_chat", {
+      requestId,
+      prompt,
+      conversationId: conversationId || null,
+      model: model || null,
+    }),
+  cancelAgyChat: (requestId: string) =>
+    invoke<boolean>("cancel_agy_chat", { requestId }),
   summarizeMessageWithAgy: (messageId: string) =>
     invoke<string>("summarize_message_with_agy", { messageId }),
   draftReplyWithAgy: (messageId: string, instructions?: string) =>
@@ -156,5 +172,7 @@ export const api = {
     listen<UpdateStatus>("relay://update-status", (e) => handler(e.payload)),
   onSyncComplete: (handler: (report: SyncReport) => void): Promise<UnlistenFn> =>
     listen<SyncReport>("relay://sync-complete", (e) => handler(e.payload)),
+  onAgyStream: (handler: (event: AgyStreamEvent) => void): Promise<UnlistenFn> =>
+    listen<AgyStreamEvent>("relay://agy-stream", (e) => handler(e.payload)),
   openExternal: (url: string) => openUrl(url),
 };

@@ -342,3 +342,37 @@ export interface ComposeSeed {
   inReplyTo?: string | null;
   referencesHeader?: string | null;
 }
+
+export interface AgyChatReply {
+  conversation_id: string | null;
+  response: string;
+  duration_seconds: number | null;
+}
+
+export type AgyStreamEvent =
+  | {
+      kind: "status";
+      request_id: string;
+      message: string;
+    }
+  | {
+      kind: "init";
+      request_id: string;
+      conversation_id: string;
+      model: string | null;
+    }
+  | {
+      kind: "tool_update";
+      request_id: string;
+      step_index: number;
+      state: string;
+      tool_name: string;
+      label: string;
+      duration_seconds: number | null;
+      error: string | null;
+    }
+  | {
+      kind: "text_delta";
+      request_id: string;
+      delta: string;
+    };

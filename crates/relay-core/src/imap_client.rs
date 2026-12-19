@@ -7,9 +7,15 @@ use crate::providers::{classify_folder_role, clean_display_name};
 use imap::types::{Flag, NameAttribute};
 use imap::{Authenticator, Session};
 use native_tls::{TlsConnector, TlsStream};
-use std::net::TcpStream;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 type ImapSession = Session<TlsStream<TcpStream>>;
+
+const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(45);
+const IMAP_BATCH_CHUNK_SIZE: usize = 50;
 
 struct XOAuth2Authenticator {
     payload: String,
@@ -43,8 +49,46 @@ fn connect_session(account: &Account, secret: &str) -> Result<ImapSession> {
     let domain = account.imap_host.as_str();
     let port = account.imap_port;
 
-    let client = imap::connect((domain, port), domain, &tls)
-        .map_err(|e| RelayError::Imap(format!("Failed to connect to {domain}:{port}: {e}")))?;
+    let addrs: Vec<_> = (domain, port)
+        .to_socket_addrs()
+        .map_err(|e| RelayError::Imap(format!("Failed to resolve {domain}:{port}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(RelayError::Imap(format!(
+            "Failed to resolve {domain}:{port}: no addresses returned"
+        )));
+    }
+
+    let mut last_err = None;
+    let mut tcp_stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, IMAP_CONNECT_TIMEOUT) {
+            Ok(s) => {
+                tcp_stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = tcp_stream.ok_or_else(|| {
+        RelayError::Imap(format!(
+            "Failed to connect to {domain}:{port}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "connection failed".to_string())
+        ))
+    })?;
+
+    let _ = stream.set_read_timeout(Some(IMAP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IMAP_IO_TIMEOUT));
+
+    let ssl_stream = tls
+        .connect(domain, stream)
+        .map_err(|e| RelayError::Imap(format!("TLS handshake failed for {domain}:{port}: {e}")))?;
+    let mut client = imap::Client::new(ssl_stream);
+    client
+        .read_greeting()
+        .map_err(|e| RelayError::Imap(format!("Failed to read IMAP greeting from {domain}:{port}: {e}")))?;
 
     let session = match account.auth_method {
         AuthMethod::AppPassword => client
@@ -444,6 +488,247 @@ pub fn delete_folder_remote(account: &Account, secret: &str, folder_name: &str) 
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchDisposition {
+    None,
+    MoveToFolder { dest_remote: String },
+    Archive { archive_remote: Option<String> },
+    MoveToTrash { trash_remote: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchRuleItem {
+    pub item_index: usize,
+    pub source_remote_folder: String,
+    pub uid: u32,
+    pub mark_read: bool,
+    pub mark_starred: bool,
+    pub disposition: BatchDisposition,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatchRuleResult {
+    pub created_folders: Vec<String>,
+    pub item_errors: HashMap<usize, String>,
+}
+
+fn format_uid_sequence(uids: &[u32]) -> String {
+    uids.iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn apply_uid_store_chunked(
+    session: &mut ImapSession,
+    targets: &[(usize, u32)],
+    flags_cmd: &str,
+    item_errors: &mut HashMap<usize, String>,
+) -> Vec<(usize, u32)> {
+    let mut succeeded = Vec::new();
+    for chunk in targets.chunks(IMAP_BATCH_CHUNK_SIZE) {
+        let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
+        let seq = format_uid_sequence(&uids);
+        if session.uid_store(&seq, flags_cmd).is_ok() {
+            succeeded.extend_from_slice(chunk);
+        } else {
+            for &(item_index, uid) in chunk {
+                if let Err(e) = session.uid_store(uid.to_string(), flags_cmd) {
+                    item_errors
+                        .entry(item_index)
+                        .or_insert_with(|| format!("IMAP UID STORE failed: {e}"));
+                } else {
+                    succeeded.push((item_index, uid));
+                }
+            }
+        }
+    }
+    succeeded
+}
+
+pub fn apply_rule_batch_remote(
+    account: &Account,
+    secret: &str,
+    folders_to_create: &[String],
+    items: &[BatchRuleItem],
+) -> Result<BatchRuleResult> {
+    let mut result = BatchRuleResult::default();
+    if folders_to_create.is_empty() && items.is_empty() {
+        return Ok(result);
+    }
+
+    let mut session = connect_session(account, secret)?;
+
+    let mut failed_folders: HashMap<String, String> = HashMap::new();
+    for folder_name in folders_to_create {
+        match session.create(folder_name) {
+            Ok(()) => {
+                let _ = session.subscribe(folder_name);
+                result.created_folders.push(folder_name.clone());
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("already exists") || lower.contains("exists") {
+                    let _ = session.subscribe(folder_name);
+                    result.created_folders.push(folder_name.clone());
+                } else {
+                    failed_folders.insert(
+                        folder_name.to_ascii_lowercase(),
+                        format!("Failed to create folder '{folder_name}': {msg}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut by_source: BTreeMap<String, Vec<&BatchRuleItem>> = BTreeMap::new();
+    for item in items {
+        by_source
+            .entry(item.source_remote_folder.clone())
+            .or_default()
+            .push(item);
+    }
+
+    for (src_folder, group_items) in by_source {
+        if let Err(e) = session.select(&src_folder) {
+            let err_msg = format!("Failed to select folder '{src_folder}': {e}");
+            for item in group_items {
+                result.item_errors.insert(item.item_index, err_msg.clone());
+            }
+            continue;
+        }
+
+        let mark_read_targets: Vec<(usize, u32)> = group_items
+            .iter()
+            .filter(|i| i.mark_read)
+            .map(|i| (i.item_index, i.uid))
+            .collect();
+        if !mark_read_targets.is_empty() {
+            apply_uid_store_chunked(
+                &mut session,
+                &mark_read_targets,
+                "+FLAGS.SILENT (\\Seen)",
+                &mut result.item_errors,
+            );
+        }
+
+        let mark_starred_targets: Vec<(usize, u32)> = group_items
+            .iter()
+            .filter(|i| i.mark_starred)
+            .map(|i| (i.item_index, i.uid))
+            .collect();
+        if !mark_starred_targets.is_empty() {
+            apply_uid_store_chunked(
+                &mut session,
+                &mark_starred_targets,
+                "+FLAGS.SILENT (\\Flagged)",
+                &mut result.item_errors,
+            );
+        }
+
+        let mut copy_groups: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
+        let mut delete_targets: Vec<(usize, u32)> = Vec::new();
+
+        for item in &group_items {
+            if result.item_errors.contains_key(&item.item_index) {
+                continue;
+            }
+            match &item.disposition {
+                BatchDisposition::None => {}
+                BatchDisposition::MoveToFolder { dest_remote } => {
+                    if dest_remote.eq_ignore_ascii_case(&src_folder) {
+                        continue;
+                    }
+                    if let Some(err) = failed_folders.get(&dest_remote.to_ascii_lowercase()) {
+                        result.item_errors.insert(item.item_index, err.clone());
+                        continue;
+                    }
+                    copy_groups
+                        .entry(dest_remote.clone())
+                        .or_default()
+                        .push((item.item_index, item.uid));
+                }
+                BatchDisposition::MoveToTrash { trash_remote } => {
+                    if let Some(ref trash) = trash_remote {
+                        if trash.eq_ignore_ascii_case(&src_folder) {
+                            continue;
+                        }
+                        copy_groups
+                            .entry(trash.clone())
+                            .or_default()
+                            .push((item.item_index, item.uid));
+                    } else {
+                        delete_targets.push((item.item_index, item.uid));
+                    }
+                }
+                BatchDisposition::Archive { archive_remote } => {
+                    if account.provider == ProviderKind::Gmail
+                        && src_folder.eq_ignore_ascii_case("INBOX")
+                    {
+                        delete_targets.push((item.item_index, item.uid));
+                    } else if let Some(ref dest) = archive_remote {
+                        if !dest.eq_ignore_ascii_case(&src_folder) {
+                            copy_groups
+                                .entry(dest.clone())
+                                .or_default()
+                                .push((item.item_index, item.uid));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dest_remote, targets) in copy_groups {
+            for chunk in targets.chunks(IMAP_BATCH_CHUNK_SIZE) {
+                let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
+                let seq = format_uid_sequence(&uids);
+                if session.uid_copy(&seq, &dest_remote).is_ok() {
+                    delete_targets.extend_from_slice(chunk);
+                } else {
+                    for &(item_index, uid) in chunk {
+                        match session.uid_copy(uid.to_string(), &dest_remote) {
+                            Ok(()) => delete_targets.push((item_index, uid)),
+                            Err(e) => {
+                                result.item_errors.insert(
+                                    item_index,
+                                    format!("Failed to copy UID {uid} to '{dest_remote}': {e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen_uids = HashSet::new();
+        let deduped_delete: Vec<(usize, u32)> = delete_targets
+            .into_iter()
+            .filter(|(_, uid)| seen_uids.insert(*uid))
+            .collect();
+
+        if !deduped_delete.is_empty() {
+            let deleted_ok = apply_uid_store_chunked(
+                &mut session,
+                &deduped_delete,
+                "+FLAGS.SILENT (\\Deleted)",
+                &mut result.item_errors,
+            );
+            if !deleted_ok.is_empty() {
+                if let Err(e) = session.expunge() {
+                    let msg = format!("IMAP EXPUNGE failed in '{src_folder}': {e}");
+                    for (item_index, _) in deleted_ok {
+                        result.item_errors.entry(item_index).or_insert_with(|| msg.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = session.logout();
+    Ok(result)
+}
+
 fn parse_flags(flags: &[Flag<'_>]) -> (bool, bool, bool) {
     let mut is_read = false;
     let mut is_starred = false;
@@ -466,5 +751,29 @@ fn format_name_attr(attr: &NameAttribute<'_>) -> String {
         NameAttribute::Marked => "\\Marked".to_string(),
         NameAttribute::Unmarked => "\\Unmarked".to_string(),
         NameAttribute::Custom(s) => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_uid_sequence, IMAP_BATCH_CHUNK_SIZE};
+
+    #[test]
+    fn formats_uid_sequence_comma_separated() {
+        assert_eq!(format_uid_sequence(&[]), "");
+        assert_eq!(format_uid_sequence(&[42]), "42");
+        assert_eq!(format_uid_sequence(&[10, 25, 99]), "10,25,99");
+    }
+
+    #[test]
+    fn chunks_large_uid_batches() {
+        let items: Vec<u32> = (1..=106).collect();
+        let chunks: Vec<&[u32]> = items.chunks(IMAP_BATCH_CHUNK_SIZE).collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 50);
+        assert_eq!(chunks[1].len(), 50);
+        assert_eq!(chunks[2].len(), 6);
+        assert_eq!(chunks[2][0], 101);
+        assert_eq!(chunks[2][5], 106);
     }
 }

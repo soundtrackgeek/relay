@@ -2,7 +2,8 @@ mod commands;
 mod updater;
 
 use relay_core::RelayEngine;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
@@ -11,6 +12,7 @@ pub struct AppState {
     pub engine: Arc<RelayEngine>,
     pub updater: updater::UpdaterState,
     pub sync_notify: Arc<Notify>,
+    pub active_agy_requests: Arc<Mutex<HashMap<String, relay_core::agy::AgyCancelHandle>>>,
 }
 
 const SYNC_EVENT_NAME: &str = "relay://sync-complete";
@@ -71,6 +73,7 @@ pub fn run() {
                 engine: engine.clone(),
                 updater: updater::UpdaterState::new(can_auto_install),
                 sync_notify: sync_notify.clone(),
+                active_agy_requests: Arc::new(Mutex::new(HashMap::new())),
             });
 
             updater::spawn_update_scheduler(app.handle().clone());
@@ -114,6 +117,8 @@ pub fn run() {
             commands::get_agy_status,
             commands::register_agy_mcp,
             commands::ask_agy,
+            commands::ask_agy_chat,
+            commands::cancel_agy_chat,
             commands::summarize_message_with_agy,
             commands::draft_reply_with_agy,
             commands::get_update_status,

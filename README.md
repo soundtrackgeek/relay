@@ -111,7 +111,7 @@ Relay exposes **23 MCP tools**, **4 resources + 2 URI templates**, and **3 promp
 
 ### Folders/Labels & Automated Rules
 - **Folders / Labels**: Create real Gmail labels (including nested `Finance/Receipts`) and Yahoo Mail folders natively via IMAP using the `+` button next to an account in the sidebar, `relay-cli folders create`, or the `create_folder` MCP tool. System folders (`INBOX`, `Sent`, `Drafts`, `Trash`, `Spam`, etc.) cannot be renamed or deleted.
-- **Filter Rules Engine**: Rules stored in SQLite run automatically on every IMAP sync for both Gmail and Yahoo Mail (pushing moves, stars, reads, archives, and trash actions back via IMAP, auto-creating missing destination folders). Manage and preview them in **Settings → Rules**, via `relay-cli rules`, or through MCP (`create_rule`, `list_rules`, `update_rule`, `delete_rule`, `run_rules` with `dry_run: true`).
+- **Filter Rules Engine**: Rules stored in SQLite run automatically on every IMAP sync for both Gmail and Yahoo Mail (reusing a single batched IMAP session per account to push moves, stars, reads, archives, and trash actions back, auto-creating missing destination folders). Manage and preview them in **Settings → Rules**, via `relay-cli rules`, or through MCP (`create_rule`, `list_rules`, `update_rule`, `delete_rule`, `run_rules` with `dry_run: true`).
 
 ### Register Relay in `agy` CLI
 
@@ -148,7 +148,7 @@ agy -p "Search my Relay inbox for recent invoices and summarize amounts and due 
 relay-cli ask "Which unread emails need a reply?"
 ```
 
-You can also click **Ask agy**, **Summarize**, or **Draft Reply** directly inside the Relay desktop app (responses render formatted GFM Markdown with clickable links opening in your browser).
+You can also open **Ask agy** for a multi-turn streaming chat drawer (persists conversation context across follow-ups, shows live tool-call activity and elapsed time, supports **Stop** cancellation and **New chat**, and refreshes your mailbox automatically after changes), or click **Summarize** / **Draft Reply** directly on any email (all AI output renders formatted GFM Markdown with clickable links opening in your browser).
 
 > **Headless MCP permissions**: Relay's built-in **Ask agy** and `relay-cli ask` automatically pass a session-only `--settings` permission grant scoped strictly to `mcp(relay/*)` (keeping shell, file, and web tools restricted). If you run `agy -p` directly in a terminal, prefer `relay-cli ask` or add `"mcp(relay/*)"` under `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
 

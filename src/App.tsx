@@ -663,12 +663,15 @@ export function App() {
         />
       )}
 
-      {showAiDrawer && (
-        <AiDrawer
-          defaultModel={settings.agy_default_model}
-          onClose={() => setShowAiDrawer(false)}
-        />
-      )}
+      <AiDrawer
+        open={showAiDrawer}
+        defaultModel={settings.agy_default_model}
+        onClose={() => setShowAiDrawer(false)}
+        onMailboxChanged={() => {
+          refreshMetadata();
+          refreshMessages();
+        }}
+      />
 
       <div className="toast-container">
         {toasts.map((t) => (

@@ -1,15 +1,17 @@
 use crate::updater::{self, UpdateStatus};
 use crate::AppState;
 use relay_core::{
-    oauth, Account, AccountSyncResult, AccountWithStats, AgyStatus, AppSettings, CreateRuleInput,
-    Draft, EmailRule, Folder, MessageDetail, MessageFilter, MessageSummary, NewAccountInput,
-    RunRulesReport, SaveDraftInput, SearchRequest, SendEmailInput, SendEmailResult, SyncReport,
-    UpdateRuleInput,
+    agy::AgyCancelHandle, oauth, Account, AccountSyncResult, AccountWithStats, AgyChatReply,
+    AgyStatus, AppSettings, CreateRuleInput, Draft, EmailRule, Folder, MessageDetail,
+    MessageFilter, MessageSummary, NewAccountInput, RunRulesReport, SaveDraftInput, SearchRequest,
+    SendEmailInput, SendEmailResult, SyncReport, UpdateRuleInput,
 };
 use serde::Serialize;
 use std::fs;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
+
+const AGY_STREAM_EVENT: &str = "relay://agy-stream";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -449,6 +451,53 @@ pub async fn ask_agy(
         .ask_agy(&prompt, model)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ask_agy_chat(
+    request_id: String,
+    prompt: String,
+    conversation_id: Option<String>,
+    model: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AgyChatReply, String> {
+    let cancel = AgyCancelHandle::new();
+    if let Ok(mut map) = state.active_agy_requests.lock() {
+        map.insert(request_id.clone(), cancel.clone());
+    }
+
+    let app_clone = app.clone();
+    let res = state
+        .engine
+        .ask_agy_streaming(
+            &prompt,
+            model,
+            conversation_id,
+            &request_id,
+            Some(cancel),
+            move |ev| {
+                let _ = app_clone.emit(AGY_STREAM_EVENT, &ev);
+            },
+        )
+        .await
+        .map_err(|e| e.to_string());
+
+    if let Ok(mut map) = state.active_agy_requests.lock() {
+        map.remove(&request_id);
+    }
+    res
+}
+
+#[tauri::command]
+pub fn cancel_agy_chat(request_id: String, state: State<'_, AppState>) -> bool {
+    if let Ok(mut map) = state.active_agy_requests.lock() {
+        if let Some(handle) = map.remove(&request_id) {
+            handle.cancel();
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]

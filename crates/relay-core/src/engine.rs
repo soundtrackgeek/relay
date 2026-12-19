@@ -4,11 +4,11 @@ use crate::error::{RelayError, Result};
 use crate::imap_client;
 use crate::mime::extract_attachment_bytes;
 use crate::models::{
-    Account, AccountSyncResult, AccountWithStats, AgyStatus, AppSettings, AttachmentData,
-    AuthMethod, CreateRuleInput, Draft, EmailRule, Folder, FolderRole, InboxSummary, MailboxStats,
-    MessageDetail, MessageFilter, MessageSummary, NewAccountInput, ProviderKind, RuleMatchPreview,
-    RunRulesReport, SaveDraftInput, SearchRequest, SendEmailInput, SendEmailResult, SyncReport,
-    UpdateRuleInput,
+    Account, AccountSyncResult, AccountWithStats, AgyChatReply, AgyStatus, AgyStreamEvent,
+    AppSettings, AttachmentData, AuthMethod, CreateRuleInput, Draft, EmailRule, Folder,
+    FolderRole, InboxSummary, MailboxStats, MessageDetail, MessageFilter, MessageSummary,
+    NewAccountInput, ProviderKind, RuleMatchPreview, RunRulesReport, SaveDraftInput,
+    SearchRequest, SendEmailInput, SendEmailResult, SyncReport, UpdateRuleInput,
 };
 use crate::oauth;
 use crate::providers::{classify_folder_role, clean_display_name, preset_for};
@@ -581,10 +581,25 @@ impl RelayEngine {
         messages: &[MessageDetail],
         dry_run: bool,
     ) -> RunRulesReport {
+        struct PlannedRuleOp {
+            match_index: usize,
+            account_id: String,
+            message_id: String,
+            source_folder_id: String,
+            uid: u32,
+            mark_read: bool,
+            mark_starred: bool,
+            move_to_folder: Option<String>,
+            archive: bool,
+            move_to_trash: bool,
+        }
+
         let mut matches = Vec::new();
         let mut applied_count = 0usize;
         let mut error_count = 0usize;
+        let mut planned_ops: Vec<PlannedRuleOp> = Vec::new();
 
+        // Phase 1: evaluate all rules against messages in memory.
         for msg in messages {
             for rule in rules_list {
                 if !rules::rule_matches_message(rule, msg) {
@@ -592,69 +607,17 @@ impl RelayEngine {
                 }
 
                 let planned = rules::describe_actions(&rule.actions);
-                let mut applied = false;
-                let mut err_text = None;
-                let mut moved_or_deleted = false;
+                let move_dest = rule
+                    .actions
+                    .move_to_folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let moved_or_deleted =
+                    rule.actions.move_to_trash || move_dest.is_some() || rule.actions.archive;
 
-                if !dry_run {
-                    let action_res: Result<bool> = async {
-                        let is_read_opt = if rule.actions.mark_read {
-                            Some(true)
-                        } else {
-                            None
-                        };
-                        let is_starred_opt = if rule.actions.mark_starred {
-                            Some(true)
-                        } else {
-                            None
-                        };
-                        if is_read_opt.is_some() || is_starred_opt.is_some() {
-                            self.mark_message(&msg.summary.id, is_read_opt, is_starred_opt)
-                                .await?;
-                        }
-
-                        if rule.actions.move_to_trash {
-                            self.delete_message(&msg.summary.id, false).await?;
-                            Ok(true)
-                        } else if let Some(ref dest) = rule.actions.move_to_folder {
-                            let dest_trimmed = dest.trim();
-                            if !dest_trimmed.is_empty() {
-                                // Auto-create destination folder/label if it doesn't exist yet.
-                                if self
-                                    .db
-                                    .find_folder_by_selector(&msg.summary.account_id, dest_trimmed)?
-                                    .is_none()
-                                {
-                                    self.create_folder(&msg.summary.account_id, dest_trimmed)
-                                        .await?;
-                                }
-                                self.move_message(&msg.summary.id, dest_trimmed).await?;
-                                Ok(true)
-                            } else {
-                                Ok(false)
-                            }
-                        } else if rule.actions.archive {
-                            self.archive_message(&msg.summary.id).await?;
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    }
-                    .await;
-
-                    match action_res {
-                        Ok(did_move) => {
-                            applied = true;
-                            applied_count += 1;
-                            moved_or_deleted = did_move;
-                        }
-                        Err(e) => {
-                            error_count += 1;
-                            err_text = Some(e.to_string());
-                        }
-                    }
-                }
-
+                let match_index = matches.len();
                 matches.push(RuleMatchPreview {
                     rule_id: rule.id.clone(),
                     rule_name: rule.name.clone(),
@@ -663,12 +626,264 @@ impl RelayEngine {
                     subject: msg.summary.subject.clone(),
                     from_email: msg.summary.from_email.clone(),
                     actions_planned: planned,
-                    applied,
-                    error: err_text,
+                    applied: false,
+                    error: None,
                 });
+
+                if !dry_run {
+                    planned_ops.push(PlannedRuleOp {
+                        match_index,
+                        account_id: msg.summary.account_id.clone(),
+                        message_id: msg.summary.id.clone(),
+                        source_folder_id: msg.summary.folder_id.clone(),
+                        uid: msg.summary.uid,
+                        mark_read: rule.actions.mark_read && !msg.summary.is_read,
+                        mark_starred: rule.actions.mark_starred && !msg.summary.is_starred,
+                        move_to_folder: move_dest,
+                        archive: rule.actions.archive,
+                        move_to_trash: rule.actions.move_to_trash,
+                    });
+                }
 
                 if moved_or_deleted || rule.stop_processing {
                     break;
+                }
+            }
+        }
+
+        if dry_run || planned_ops.is_empty() {
+            return RunRulesReport {
+                dry_run,
+                rules_evaluated: rules_list.len(),
+                messages_scanned: messages.len(),
+                matches,
+                applied_count,
+                error_count,
+            };
+        }
+
+        // Phase 2: group operations by account and execute each account in one batched IMAP session.
+        let mut by_account: std::collections::BTreeMap<String, Vec<PlannedRuleOp>> =
+            std::collections::BTreeMap::new();
+        for op in planned_ops {
+            by_account.entry(op.account_id.clone()).or_default().push(op);
+        }
+
+        for (account_id, ops) in by_account {
+            let account = match self.db.get_account(&account_id) {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    for op in ops {
+                        matches[op.match_index].error = Some("Account not found".to_string());
+                        error_count += 1;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for op in ops {
+                        matches[op.match_index].error = Some(msg.clone());
+                        error_count += 1;
+                    }
+                    continue;
+                }
+            };
+
+            let secret = match self.resolve_auth_secret(&account).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for op in ops {
+                        matches[op.match_index].error = Some(msg.clone());
+                        error_count += 1;
+                    }
+                    continue;
+                }
+            };
+
+            let archive_folder = self
+                .db
+                .find_folder_by_role(&account.id, FolderRole::Archive)
+                .ok()
+                .flatten();
+            let trash_folder = self
+                .db
+                .find_folder_by_role(&account.id, FolderRole::Trash)
+                .ok()
+                .flatten();
+
+            let mut folders_to_create: Vec<String> = Vec::new();
+            let mut folders_to_create_lower: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut batch_items: Vec<imap_client::BatchRuleItem> = Vec::new();
+            let mut dispatched_ops: Vec<(PlannedRuleOp, imap_client::BatchDisposition)> = Vec::new();
+
+            for op in ops {
+                let src_folder = match self.db.get_folder(&op.source_folder_id) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        matches[op.match_index].error = Some("Source folder not found".to_string());
+                        error_count += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        matches[op.match_index].error = Some(e.to_string());
+                        error_count += 1;
+                        continue;
+                    }
+                };
+
+                let disposition = if op.move_to_trash {
+                    imap_client::BatchDisposition::MoveToTrash {
+                        trash_remote: trash_folder.as_ref().map(|f| f.remote_name.clone()),
+                    }
+                } else if let Some(ref dest_raw) = op.move_to_folder {
+                    match self.db.find_folder_by_selector(&account.id, dest_raw) {
+                        Ok(Some(existing)) => {
+                            if existing.id == src_folder.id {
+                                imap_client::BatchDisposition::None
+                            } else {
+                                imap_client::BatchDisposition::MoveToFolder {
+                                    dest_remote: existing.remote_name,
+                                }
+                            }
+                        }
+                        Ok(None) => match validate_folder_name(dest_raw) {
+                            Ok(valid_name) => {
+                                let lower = valid_name.to_ascii_lowercase();
+                                if folders_to_create_lower.insert(lower) {
+                                    folders_to_create.push(valid_name.clone());
+                                }
+                                imap_client::BatchDisposition::MoveToFolder {
+                                    dest_remote: valid_name,
+                                }
+                            }
+                            Err(e) => {
+                                matches[op.match_index].error = Some(e.to_string());
+                                error_count += 1;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            matches[op.match_index].error = Some(e.to_string());
+                            error_count += 1;
+                            continue;
+                        }
+                    }
+                } else if op.archive {
+                    imap_client::BatchDisposition::Archive {
+                        archive_remote: archive_folder.as_ref().map(|f| f.remote_name.clone()),
+                    }
+                } else {
+                    imap_client::BatchDisposition::None
+                };
+
+                // Skip redundant IMAP work for pure no-ops (e.g., already read & already in target folder).
+                if !op.mark_read
+                    && !op.mark_starred
+                    && disposition == imap_client::BatchDisposition::None
+                {
+                    matches[op.match_index].applied = true;
+                    applied_count += 1;
+                    continue;
+                }
+
+                batch_items.push(imap_client::BatchRuleItem {
+                    item_index: op.match_index,
+                    source_remote_folder: src_folder.remote_name,
+                    uid: op.uid,
+                    mark_read: op.mark_read,
+                    mark_starred: op.mark_starred,
+                    disposition: disposition.clone(),
+                });
+                dispatched_ops.push((op, disposition));
+            }
+
+            if batch_items.is_empty() && folders_to_create.is_empty() {
+                continue;
+            }
+
+            let acc_clone = account.clone();
+            let secret_clone = secret.clone();
+            let create_clone = folders_to_create.clone();
+            let items_clone = batch_items;
+
+            let batch_res = tokio::task::spawn_blocking(move || {
+                imap_client::apply_rule_batch_remote(
+                    &acc_clone,
+                    &secret_clone,
+                    &create_clone,
+                    &items_clone,
+                )
+            })
+            .await
+            .map_err(|e| RelayError::Other(e.to_string()))
+            .and_then(|r| r);
+
+            match batch_res {
+                Ok(res) => {
+                    for folder_name in &res.created_folders {
+                        let _ = self.db.upsert_folder(
+                            &account.id,
+                            folder_name,
+                            &clean_display_name(folder_name),
+                            FolderRole::Custom,
+                            "/",
+                        );
+                    }
+
+                    for (op, disposition) in dispatched_ops {
+                        if let Some(err) = res.item_errors.get(&op.match_index) {
+                            matches[op.match_index].error = Some(err.clone());
+                            error_count += 1;
+                            continue;
+                        }
+
+                        if op.mark_read || op.mark_starred {
+                            let _ = self.db.update_message_flags(
+                                &op.message_id,
+                                op.mark_read.then_some(true),
+                                op.mark_starred.then_some(true),
+                            );
+                        }
+
+                        match disposition {
+                            imap_client::BatchDisposition::None => {}
+                            imap_client::BatchDisposition::MoveToFolder { dest_remote } => {
+                                if let Ok(Some(folder)) =
+                                    self.db.find_folder_by_selector(&account.id, &dest_remote)
+                                {
+                                    let _ = self.db.move_message_local(&op.message_id, &folder.id);
+                                }
+                            }
+                            imap_client::BatchDisposition::Archive { .. } => {
+                                if let Some(ref af) = archive_folder {
+                                    let _ = self.db.move_message_local(&op.message_id, &af.id);
+                                } else {
+                                    let _ = self.db.delete_message_local(&op.message_id);
+                                }
+                            }
+                            imap_client::BatchDisposition::MoveToTrash { .. } => {
+                                if let Some(ref tf) = trash_folder {
+                                    if op.source_folder_id != tf.id {
+                                        let _ = self.db.move_message_local(&op.message_id, &tf.id);
+                                    }
+                                } else {
+                                    let _ = self.db.delete_message_local(&op.message_id);
+                                }
+                            }
+                        }
+
+                        matches[op.match_index].applied = true;
+                        applied_count += 1;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for (op, _) in dispatched_ops {
+                        matches[op.match_index].error = Some(msg.clone());
+                        error_count += 1;
+                    }
                 }
             }
         }
@@ -1169,6 +1384,42 @@ impl RelayEngine {
 
         tokio::task::spawn_blocking(move || {
             crate::agy::ask_agy(&prompt_owned, chosen_model.as_deref(), agy_path.as_deref())
+        })
+        .await
+        .map_err(|e| RelayError::Other(e.to_string()))?
+    }
+
+    pub async fn ask_agy_streaming<F>(
+        &self,
+        prompt: &str,
+        model: Option<String>,
+        conversation_id: Option<String>,
+        request_id: &str,
+        cancel: Option<crate::agy::AgyCancelHandle>,
+        on_event: F,
+    ) -> Result<AgyChatReply>
+    where
+        F: FnMut(AgyStreamEvent) + Send + 'static,
+    {
+        let settings = self.get_settings().unwrap_or_default();
+        let chosen_model = model
+            .filter(|m| !m.trim().is_empty())
+            .or(settings.agy_default_model);
+        let agy_path = settings.agy_path;
+        let prompt_owned = prompt.to_string();
+        let conv_owned = conversation_id.filter(|c| !c.trim().is_empty());
+        let req_owned = request_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            crate::agy::ask_agy_streaming(
+                &prompt_owned,
+                chosen_model.as_deref(),
+                conv_owned.as_deref(),
+                agy_path.as_deref(),
+                &req_owned,
+                cancel,
+                on_event,
+            )
         })
         .await
         .map_err(|e| RelayError::Other(e.to_string()))?
