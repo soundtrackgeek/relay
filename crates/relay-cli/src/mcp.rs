@@ -1,6 +1,7 @@
 use anyhow::Result;
 use relay_core::{
-    FolderRole, MessageFilter, RelayEngine, SaveDraftInput, SearchRequest, SendEmailInput,
+    CreateRuleInput, FolderRole, MessageFilter, RelayEngine, RuleActions, RuleConditions,
+    RuleMatchMode, SaveDraftInput, SearchRequest, SendEmailInput, UpdateRuleInput,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -142,7 +143,7 @@ fn handle_initialize(params: &Value) -> Value {
             "name": "relay-mail",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Relay provides fast local access to synced Gmail and Yahoo Mail accounts. Use `get_inbox_summary` for a quick overview, `search_messages` for full-text search (supports email addresses, subjects, senders, body text), `read_message` or `read_thread` to inspect full content, and `create_draft` to prepare replies safely. Sending emails (`send_email`) and permanent deletion (`delete_message` with `permanent: true`) are disabled by default unless enabled in Relay Settings."
+        "instructions": "Relay provides fast local access to synced Gmail and Yahoo Mail accounts. Use `get_inbox_summary` for a quick overview, `search_messages` for full-text search, `read_message` or `read_thread` to inspect full content, and `create_draft` to prepare replies safely. You can create, rename, and delete custom folders/labels natively on Gmail and Yahoo Mail via `create_folder`, `rename_folder`, and `delete_folder` (folder deletion requires `mcp_allow_delete=true`). You can also manage automated email filter rules via `list_rules`, `create_rule`, `update_rule`, `delete_rule`, and `run_rules` (pass `dry_run: true` to preview matches safely); enabled rules run automatically on every sync. Sending emails (`send_email`) and permanent deletion (`delete_message` with `permanent: true`, or `delete_folder`) are disabled by default unless enabled in Relay Settings."
     })
 }
 
@@ -337,6 +338,132 @@ fn handle_tools_list() -> Value {
                         "draft_id": { "type": "string" }
                     },
                     "required": ["account", "to", "subject", "body"]
+                }
+            },
+            {
+                "name": "create_folder",
+                "description": "Create a new custom folder/label natively on Gmail (label, including nested like Finance/Receipts) or Yahoo Mail (folder) via IMAP.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "account": { "type": "string", "description": "Account ID or email address." },
+                        "name": { "type": "string", "description": "Folder or label name to create." }
+                    },
+                    "required": ["account", "name"]
+                }
+            },
+            {
+                "name": "rename_folder",
+                "description": "Rename an existing custom folder/label via IMAP (system folders like INBOX/Sent/Trash cannot be renamed).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "account": { "type": "string", "description": "Account ID or email address." },
+                        "folder": { "type": "string", "description": "Existing folder ID, remote name, or display name." },
+                        "new_name": { "type": "string", "description": "New folder/label name." }
+                    },
+                    "required": ["account", "folder", "new_name"]
+                }
+            },
+            {
+                "name": "delete_folder",
+                "description": "Delete a custom folder/label via IMAP. Blocked on system folders and requires mcp_allow_delete=true in Relay Settings.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "account": { "type": "string", "description": "Account ID or email address." },
+                        "folder": { "type": "string", "description": "Custom folder ID, remote name, or display name." }
+                    },
+                    "required": ["account", "folder"]
+                }
+            },
+            {
+                "name": "list_rules",
+                "description": "List automated email filter rules stored in Relay.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "account": { "type": "string", "description": "Optional account ID or email (includes global rules)." }
+                    }
+                }
+            },
+            {
+                "name": "create_rule",
+                "description": "Create an automated email filter rule in Relay (runs automatically on every IMAP sync for Gmail and Yahoo Mail). Destination folders in move_to_folder are auto-created if missing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short descriptive rule name." },
+                        "account": { "type": "string", "description": "Optional account ID or email (omit to apply to all accounts)." },
+                        "match_mode": { "type": "string", "enum": ["all", "any"], "description": "Whether all or any conditions must match (default all)." },
+                        "from_contains": { "type": "string" },
+                        "to_contains": { "type": "string" },
+                        "subject_contains": { "type": "string" },
+                        "body_contains": { "type": "string" },
+                        "has_attachments": { "type": "boolean" },
+                        "source_folder_role": { "type": "string", "description": "Folder role to match (default inbox)." },
+                        "move_to_folder": { "type": "string", "description": "Destination folder/label name (auto-created on IMAP if missing)." },
+                        "archive": { "type": "boolean" },
+                        "mark_read": { "type": "boolean" },
+                        "mark_starred": { "type": "boolean" },
+                        "move_to_trash": { "type": "boolean" },
+                        "priority": { "type": "integer", "description": "Lower runs first (default 100)." },
+                        "stop_processing": { "type": "boolean", "description": "Stop evaluating lower-priority rules when matched." },
+                        "enabled": { "type": "boolean", "description": "Default true." }
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "update_rule",
+                "description": "Update an existing automated email filter rule (enable/disable, rename, change conditions or actions).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "rule_id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "account": { "type": "string", "description": "Account ID/email, or empty string to make global." },
+                        "enabled": { "type": "boolean" },
+                        "priority": { "type": "integer" },
+                        "stop_processing": { "type": "boolean" },
+                        "match_mode": { "type": "string", "enum": ["all", "any"] },
+                        "from_contains": { "type": "string" },
+                        "to_contains": { "type": "string" },
+                        "subject_contains": { "type": "string" },
+                        "body_contains": { "type": "string" },
+                        "has_attachments": { "type": "boolean" },
+                        "source_folder_role": { "type": "string" },
+                        "move_to_folder": { "type": "string" },
+                        "archive": { "type": "boolean" },
+                        "mark_read": { "type": "boolean" },
+                        "mark_starred": { "type": "boolean" },
+                        "move_to_trash": { "type": "boolean" }
+                    },
+                    "required": ["rule_id"]
+                }
+            },
+            {
+                "name": "delete_rule",
+                "description": "Delete an automated email filter rule by ID.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "rule_id": { "type": "string" }
+                    },
+                    "required": ["rule_id"]
+                }
+            },
+            {
+                "name": "run_rules",
+                "description": "Run enabled filter rules (or a specific rule_id) retroactively across cached messages. Use dry_run=true to preview matches safely before moving/modifying mail.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "rule_id": { "type": "string", "description": "Optional specific rule ID to run." },
+                        "account": { "type": "string", "description": "Optional account ID or email." },
+                        "dry_run": { "type": "boolean", "description": "Preview matching messages without making changes (default false)." },
+                        "limit": { "type": "integer", "description": "Max cached messages to scan (default 200)." }
+                    }
                 }
             }
         ]
@@ -661,6 +788,261 @@ async fn handle_tools_call(
                 .and_then(|v| serde_json::to_value(v).map_err(Into::into))
                 .map_err(|e| e.to_string())
         }
+        "create_folder" => {
+            let account = match args.get("account").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'account'")),
+            };
+            let folder_name = match args.get("name").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'name'")),
+            };
+            engine
+                .create_folder(account, folder_name)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
+        "rename_folder" => {
+            let account = match args.get("account").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'account'")),
+            };
+            let folder = match args.get("folder").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'folder'")),
+            };
+            let new_name = match args.get("new_name").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'new_name'")),
+            };
+            engine
+                .rename_folder(account, folder, new_name)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
+        "delete_folder" => {
+            let settings = engine.get_settings().unwrap_or_default();
+            if !settings.mcp_allow_delete {
+                return Ok(tool_error(
+                    "Deleting folders via MCP is disabled for safety. Enable 'Allow MCP agents to permanently delete emails' in Relay Settings (or run `relay-cli config set mcp_allow_delete true`).",
+                ));
+            }
+            let account = match args.get("account").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'account'")),
+            };
+            let folder = match args.get("folder").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'folder'")),
+            };
+            engine
+                .delete_folder(account, folder)
+                .await
+                .map(|deleted| json!({ "deleted": deleted, "folder": folder }))
+                .map_err(|e| e.to_string())
+        }
+        "list_rules" => {
+            let acc = args.get("account").and_then(|v| v.as_str());
+            engine
+                .list_rules(acc)
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
+        "create_rule" => {
+            let rule_name = match args.get("name").and_then(|v| v.as_str()) {
+                Some(v) => v.to_string(),
+                None => return Ok(tool_error("Missing required argument 'name'")),
+            };
+            let match_mode = args
+                .get("match_mode")
+                .and_then(|v| v.as_str())
+                .and_then(|s| RuleMatchMode::from_str(s).ok())
+                .unwrap_or(RuleMatchMode::All);
+            let source_folder_role = args
+                .get("source_folder_role")
+                .and_then(|v| v.as_str())
+                .and_then(|s| FolderRole::from_str(s).ok());
+            let input = CreateRuleInput {
+                name: rule_name,
+                account_id: args.get("account").and_then(|v| v.as_str()).map(String::from),
+                enabled: args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                priority: args
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .map(|p| p as i32)
+                    .unwrap_or(100),
+                stop_processing: args
+                    .get("stop_processing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                match_mode,
+                conditions: RuleConditions {
+                    from_contains: args
+                        .get("from_contains")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    to_contains: args
+                        .get("to_contains")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    subject_contains: args
+                        .get("subject_contains")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    body_contains: args
+                        .get("body_contains")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    has_attachments: args.get("has_attachments").and_then(|v| v.as_bool()),
+                    source_folder_role,
+                },
+                actions: RuleActions {
+                    move_to_folder: args
+                        .get("move_to_folder")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    archive: args
+                        .get("archive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    mark_read: args
+                        .get("mark_read")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    mark_starred: args
+                        .get("mark_starred")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    move_to_trash: args
+                        .get("move_to_trash")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                },
+            };
+            engine
+                .create_rule(input)
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
+        "update_rule" => {
+            let rule_id = match args.get("rule_id").and_then(|v| v.as_str()) {
+                Some(v) => v.to_string(),
+                None => return Ok(tool_error("Missing required argument 'rule_id'")),
+            };
+            let existing = match engine.db.get_rule(&rule_id) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(tool_error(&format!("Rule '{rule_id}' not found"))),
+                Err(e) => return Ok(tool_error(&e.to_string())),
+            };
+
+            let mut conditions = existing.conditions.clone();
+            if args.get("from_contains").is_some() {
+                conditions.from_contains = args
+                    .get("from_contains")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if args.get("to_contains").is_some() {
+                conditions.to_contains = args
+                    .get("to_contains")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if args.get("subject_contains").is_some() {
+                conditions.subject_contains = args
+                    .get("subject_contains")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if args.get("body_contains").is_some() {
+                conditions.body_contains = args
+                    .get("body_contains")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if args.get("has_attachments").is_some() {
+                conditions.has_attachments = args.get("has_attachments").and_then(|v| v.as_bool());
+            }
+            if args.get("source_folder_role").is_some() {
+                conditions.source_folder_role = args
+                    .get("source_folder_role")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| FolderRole::from_str(s).ok());
+            }
+
+            let mut actions = existing.actions.clone();
+            if args.get("move_to_folder").is_some() {
+                actions.move_to_folder = args
+                    .get("move_to_folder")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if let Some(v) = args.get("archive").and_then(|v| v.as_bool()) {
+                actions.archive = v;
+            }
+            if let Some(v) = args.get("mark_read").and_then(|v| v.as_bool()) {
+                actions.mark_read = v;
+            }
+            if let Some(v) = args.get("mark_starred").and_then(|v| v.as_bool()) {
+                actions.mark_starred = v;
+            }
+            if let Some(v) = args.get("move_to_trash").and_then(|v| v.as_bool()) {
+                actions.move_to_trash = v;
+            }
+
+            let account_id = args
+                .get("account")
+                .map(|v| v.as_str().map(String::from).filter(|s| !s.trim().is_empty()));
+            let input = UpdateRuleInput {
+                name: args.get("name").and_then(|v| v.as_str()).map(String::from),
+                account_id,
+                enabled: args.get("enabled").and_then(|v| v.as_bool()),
+                priority: args
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .map(|p| p as i32),
+                stop_processing: args.get("stop_processing").and_then(|v| v.as_bool()),
+                match_mode: args
+                    .get("match_mode")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| RuleMatchMode::from_str(s).ok()),
+                conditions: Some(conditions),
+                actions: Some(actions),
+            };
+            engine
+                .update_rule(&rule_id, input)
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
+        "delete_rule" => {
+            let rule_id = match args.get("rule_id").and_then(|v| v.as_str()) {
+                Some(v) => v,
+                None => return Ok(tool_error("Missing required argument 'rule_id'")),
+            };
+            engine
+                .delete_rule(rule_id)
+                .map(|deleted| json!({ "deleted": deleted, "rule_id": rule_id }))
+                .map_err(|e| e.to_string())
+        }
+        "run_rules" => {
+            let rule_id = args.get("rule_id").and_then(|v| v.as_str());
+            let acc = args.get("account").and_then(|v| v.as_str());
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            engine
+                .run_rules(rule_id, acc, dry_run, limit)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+                .map_err(|e| e.to_string())
+        }
         unknown => return Err((-32602, format!("Unknown tool: {unknown}"))),
     };
 
@@ -719,6 +1101,12 @@ fn handle_resources_list() -> Value {
                 "name": "Mailbox Stats",
                 "description": "Counts of accounts, folders, messages, unread items, starred items, and drafts.",
                 "mimeType": "application/json"
+            },
+            {
+                "uri": "relay://rules",
+                "name": "Email Filter Rules",
+                "description": "All configured automated email filter rules in Relay.",
+                "mimeType": "application/json"
             }
         ]
     })
@@ -767,6 +1155,9 @@ fn handle_resources_read(
         serde_json::to_string_pretty(&data).map_err(|e| (-32000, e.to_string()))?
     } else if uri == "relay://stats" {
         let data = engine.get_stats().map_err(|e| (-32000, e.to_string()))?;
+        serde_json::to_string_pretty(&data).map_err(|e| (-32000, e.to_string()))?
+    } else if uri == "relay://rules" {
+        let data = engine.list_rules(None).map_err(|e| (-32000, e.to_string()))?;
         serde_json::to_string_pretty(&data).map_err(|e| (-32000, e.to_string()))?
     } else if let Some(msg_id) = uri.strip_prefix("relay://message/") {
         let mut msg = engine
@@ -985,15 +1376,19 @@ mod tests {
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"send_email","arguments":{"account":"user@gmail.com","to":["team@example.com"],"subject":"Blocked","body":"Should fail"}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"relay://stats"}}),
             json!({"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"daily_briefing"}}),
-            json!({"jsonrpc":"2.0","id":10,"method":"unknown/method"}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"delete_folder","arguments":{"account":"user@gmail.com","folder":"Custom"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"create_rule","arguments":{"name":"Welcome Rule","from_contains":"team@example.com","subject_contains":"Welcome","move_to_folder":"Onboarding","mark_read":true}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run_rules","arguments":{"dry_run":true}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"relay://rules"}}),
+            json!({"jsonrpc":"2.0","id":14,"method":"unknown/method"}),
         ];
 
-        let responses = send_lines(engine, &reqs).await;
+        let responses = send_lines(engine.clone(), &reqs).await;
         // notifications/initialized must NOT emit a response
-        assert_eq!(responses.len(), 10);
+        assert_eq!(responses.len(), 14);
 
         assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 23);
         assert_eq!(responses[2]["result"]["isError"], false);
         assert!(responses[2]["result"]["content"][0]["text"]
             .as_str()
@@ -1023,8 +1418,47 @@ mod tests {
             .contains("\"total_messages\": 1"));
         // prompts/get returns briefing messages
         assert_eq!(responses[8]["result"]["messages"].as_array().unwrap().len(), 1);
+        // delete_folder is blocked by default safety guard
+        assert_eq!(responses[9]["result"]["isError"], true);
+        assert!(responses[9]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disabled for safety"));
+        // create_rule succeeds and dry_run run_rules matches the seeded Welcome email
+        assert_eq!(responses[10]["result"]["isError"], false);
+        let created_rule: Value =
+            serde_json::from_str(responses[10]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let rule_id = created_rule["id"].as_str().unwrap().to_string();
+        assert_eq!(responses[11]["result"]["isError"], false);
+        assert!(responses[11]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("move_to_folder:Onboarding"));
+        // resources/read relay://rules includes the created rule
+        assert!(responses[12]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Welcome Rule"));
         // unknown method returns -32601
-        assert_eq!(responses[9]["error"]["code"], -32601);
+        assert_eq!(responses[13]["error"]["code"], -32601);
+
+        // Also test update_rule & delete_rule round-trip
+        let follow_up = vec![
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"update_rule","arguments":{"rule_id":rule_id,"enabled":false}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"delete_rule","arguments":{"rule_id":rule_id}}}),
+        ];
+        let fu_res = send_lines(engine, &follow_up).await;
+        assert_eq!(fu_res[0]["result"]["isError"], false);
+        assert!(fu_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"enabled\": false"));
+        assert_eq!(fu_res[1]["result"]["isError"], false);
+        assert!(fu_res[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"deleted\": true"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

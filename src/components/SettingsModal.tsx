@@ -15,16 +15,21 @@ import type {
   AgyStatus,
   AppInfo,
   AppSettings,
+  EmailRule,
+  Folder,
+  RuleMatchMode,
+  RunRulesReport,
   UpdateStatus,
 } from "../types/relay";
 import { formatFullDate, providerColor } from "../utils/format";
 
-export type SettingsTab = "accounts" | "general" | "updates" | "ai";
+export type SettingsTab = "accounts" | "general" | "rules" | "updates" | "ai";
 
 interface SettingsModalProps {
   initialTab: SettingsTab;
   settings: AppSettings;
   accounts: AccountWithStats[];
+  folders: Folder[];
   updateStatus: UpdateStatus;
   appInfo: AppInfo | null;
   onClose: () => void;
@@ -57,6 +62,7 @@ export function SettingsModal({
   initialTab,
   settings,
   accounts,
+  folders,
   updateStatus,
   appInfo,
   onClose,
@@ -74,6 +80,29 @@ export function SettingsModal({
   const [agyBusy, setAgyBusy] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
 
+  const [rules, setRules] = useState<EmailRule[]>([]);
+  const [ruleBusy, setRuleBusy] = useState(false);
+  const [ruleReport, setRuleReport] = useState<RunRulesReport | null>(null);
+  const [ruleName, setRuleName] = useState("");
+  const [ruleAccount, setRuleAccount] = useState("");
+  const [ruleMatchMode, setRuleMatchMode] = useState<RuleMatchMode>("all");
+  const [ruleFrom, setRuleFrom] = useState("");
+  const [ruleSubject, setRuleSubject] = useState("");
+  const [ruleBody, setRuleBody] = useState("");
+  const [ruleHasAttach, setRuleHasAttach] = useState(false);
+  const [ruleMoveTo, setRuleMoveTo] = useState("");
+  const [ruleMarkRead, setRuleMarkRead] = useState(false);
+  const [ruleMarkStar, setRuleMarkStar] = useState(false);
+  const [ruleArchive, setRuleArchive] = useState(false);
+  const [ruleTrash, setRuleTrash] = useState(false);
+
+  const loadRules = () => {
+    api
+      .listRules()
+      .then(setRules)
+      .catch(() => setRules([]));
+  };
+
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
@@ -84,8 +113,94 @@ export function SettingsModal({
         .getAgyStatus()
         .then(setAgyStatus)
         .catch(() => setAgyStatus(null));
+    } else if (tab === "rules") {
+      loadRules();
     }
   }, [tab]);
+
+  const handleCreateRule = async () => {
+    setRuleBusy(true);
+    setRuleReport(null);
+    try {
+      await api.createRule({
+        name: ruleName.trim(),
+        account_id: ruleAccount || null,
+        match_mode: ruleMatchMode,
+        conditions: {
+          from_contains: ruleFrom.trim() || null,
+          subject_contains: ruleSubject.trim() || null,
+          body_contains: ruleBody.trim() || null,
+          has_attachments: ruleHasAttach ? true : null,
+        },
+        actions: {
+          move_to_folder: !ruleArchive && !ruleTrash ? ruleMoveTo.trim() || null : null,
+          archive: ruleArchive && !ruleTrash,
+          mark_read: ruleMarkRead,
+          mark_starred: ruleMarkStar,
+          move_to_trash: ruleTrash,
+        },
+      });
+      setRuleName("");
+      setRuleFrom("");
+      setRuleSubject("");
+      setRuleBody("");
+      setRuleHasAttach(false);
+      setRuleMoveTo("");
+      setRuleMarkRead(false);
+      setRuleMarkStar(false);
+      setRuleArchive(false);
+      setRuleTrash(false);
+      loadRules();
+      onToast("Filter rule created");
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const handleToggleRule = async (rule: EmailRule) => {
+    try {
+      await api.updateRule(rule.id, { enabled: !rule.enabled });
+      loadRules();
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleDeleteRule = async (ruleId: string) => {
+    try {
+      await api.deleteRule(ruleId);
+      loadRules();
+      onToast("Rule deleted");
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleRunRules = async (dryRun: boolean, ruleId?: string) => {
+    setRuleBusy(true);
+    try {
+      const report = await api.runRules({ ruleId, dryRun, limit: 200 });
+      setRuleReport(report);
+      if (!dryRun && report.applied_count > 0) {
+        onAccountsChanged();
+      }
+      onToast(
+        dryRun
+          ? `Preview: ${report.matches.length} match(es) across ${report.messages_scanned} emails`
+          : `Applied ${report.applied_count} rule action(s)`,
+      );
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const uniqueFolderNames = Array.from(
+    new Set(folders.map((f) => f.display_name).filter(Boolean)),
+  );
 
   const handlePersist = async (next: AppSettings) => {
     setDraft(next);
@@ -155,6 +270,7 @@ export function SettingsModal({
             [
               ["accounts", "Accounts"],
               ["general", "General & Sync"],
+              ["rules", "Rules"],
               ["updates", "Updates"],
               ["ai", "AI & MCP (agy)"],
             ] as [SettingsTab, string][]
@@ -306,6 +422,275 @@ export function SettingsModal({
                   <strong>Local data directory:</strong> {appInfo.data_dir}
                 </div>
               )}
+            </>
+          )}
+
+          {tab === "rules" && (
+            <>
+              <div className="callout callout-info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <strong>Automated Email Filters</strong>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                    Rules run automatically on every sync for Gmail &amp; Yahoo Mail and push moves, stars, reads, and archives back via IMAP. Destination folders are auto-created if missing.
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    className="btn btn-sm"
+                    disabled={ruleBusy || rules.length === 0}
+                    onClick={() => handleRunRules(true)}
+                  >
+                    Preview All
+                  </button>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={ruleBusy || rules.length === 0}
+                    onClick={() => handleRunRules(false)}
+                  >
+                    Run All Now
+                  </button>
+                </div>
+              </div>
+
+              {ruleReport && (
+                <div className="callout">
+                  <strong>
+                    {ruleReport.dry_run ? "Dry-Run Preview:" : "Execution Report:"}
+                  </strong>{" "}
+                  Scanned {ruleReport.messages_scanned} messages across{" "}
+                  {ruleReport.rules_evaluated} rule(s) — {ruleReport.matches.length} match(es)
+                  {!ruleReport.dry_run && `, ${ruleReport.applied_count} applied`}
+                  {ruleReport.error_count > 0 && `, ${ruleReport.error_count} error(s)`}.
+                  {ruleReport.matches.length > 0 && (
+                    <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+                      {ruleReport.matches.slice(0, 6).map((m, idx) => (
+                        <li key={`${m.rule_id}-${m.message_id}-${idx}`}>
+                          <strong>[{m.rule_name}]</strong> {m.subject || "(No subject)"} —{" "}
+                          {m.actions_planned.join(", ")}
+                          {m.error && (
+                            <span style={{ color: "var(--danger)" }}> ({m.error})</span>
+                          )}
+                        </li>
+                      ))}
+                      {ruleReport.matches.length > 6 && (
+                        <li>…and {ruleReport.matches.length - 6} more</li>
+                      )}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {rules.length === 0 ? (
+                <div className="callout">No filter rules yet. Create one below or ask <code>agy</code> to set one up!</div>
+              ) : (
+                rules.map((r) => {
+                  const conds: string[] = [];
+                  if (r.conditions.from_contains) conds.push(`from:${r.conditions.from_contains}`);
+                  if (r.conditions.to_contains) conds.push(`to:${r.conditions.to_contains}`);
+                  if (r.conditions.subject_contains) conds.push(`subject:${r.conditions.subject_contains}`);
+                  if (r.conditions.body_contains) conds.push(`body:${r.conditions.body_contains}`);
+                  if (r.conditions.has_attachments != null) conds.push(`attachments:${r.conditions.has_attachments}`);
+                  const acts: string[] = [];
+                  if (r.actions.mark_read) acts.push("mark read");
+                  if (r.actions.mark_starred) acts.push("star");
+                  if (r.actions.move_to_folder) acts.push(`move → ${r.actions.move_to_folder}`);
+                  else if (r.actions.archive) acts.push("archive");
+                  else if (r.actions.move_to_trash) acts.push("trash");
+
+                  return (
+                    <div key={r.id} className="setting-row">
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={r.enabled}
+                          onChange={() => handleToggleRule(r)}
+                          style={{ marginTop: 3 }}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div className="setting-label">
+                            {r.name}{" "}
+                            <span style={{ fontWeight: 400, fontSize: 11.5, color: "var(--text-subtle)" }}>
+                              ({r.match_mode.toUpperCase()})
+                            </span>
+                          </div>
+                          <div className="setting-desc">
+                            If {conds.join(r.match_mode === "all" ? " AND " : " OR ")} → {acts.join(", ")}
+                          </div>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                        <button
+                          className="btn btn-sm"
+                          disabled={ruleBusy}
+                          onClick={() => handleRunRules(true, r.id)}
+                        >
+                          Preview
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={ruleBusy}
+                          onClick={() => handleRunRules(false, r.id)}
+                        >
+                          Run
+                        </button>
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={() => handleDeleteRule(r.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+
+              <div className="callout" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontWeight: 650 }}>New Filter Rule</div>
+                <div className="grid-2">
+                  <div className="field">
+                    <label>Rule Name</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. Move Receipts"
+                      value={ruleName}
+                      onChange={(e) => setRuleName(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Account Scope</label>
+                    <select
+                      className="select"
+                      value={ruleAccount}
+                      onChange={(e) => setRuleAccount(e.target.value)}
+                    >
+                      <option value="">All accounts</option>
+                      {accounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.display_name} ({a.email})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field">
+                    <label>From contains</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. billing@"
+                      value={ruleFrom}
+                      onChange={(e) => setRuleFrom(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Subject contains</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. receipt"
+                      value={ruleSubject}
+                      onChange={(e) => setRuleSubject(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field">
+                    <label>Body contains</label>
+                    <input
+                      className="input"
+                      placeholder="optional keyword"
+                      value={ruleBody}
+                      onChange={(e) => setRuleBody(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Match Mode</label>
+                    <div className="filter-chips" style={{ marginTop: 4 }}>
+                      <button
+                        className={`chip ${ruleMatchMode === "all" ? "active" : ""}`}
+                        onClick={() => setRuleMatchMode("all")}
+                      >
+                        Match ALL
+                      </button>
+                      <button
+                        className={`chip ${ruleMatchMode === "any" ? "active" : ""}`}
+                        onClick={() => setRuleMatchMode("any")}
+                      >
+                        Match ANY
+                      </button>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, marginLeft: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={ruleHasAttach}
+                          onChange={(e) => setRuleHasAttach(e.target.checked)}
+                        />
+                        Has attachment
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>Move to folder / label (auto-creates if new)</label>
+                  <input
+                    className="input"
+                    list="relay-folder-list"
+                    placeholder="e.g. Receipts or Finance/Invoices"
+                    value={ruleMoveTo}
+                    disabled={ruleArchive || ruleTrash}
+                    onChange={(e) => setRuleMoveTo(e.target.value)}
+                  />
+                  <datalist id="relay-folder-list">
+                    {uniqueFolderNames.map((n) => (
+                      <option key={n} value={n} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 12, fontSize: 12, flexWrap: "wrap" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <input type="checkbox" checked={ruleMarkRead} onChange={(e) => setRuleMarkRead(e.target.checked)} />
+                      Mark read
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <input type="checkbox" checked={ruleMarkStar} onChange={(e) => setRuleMarkStar(e.target.checked)} />
+                      Star
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <input
+                        type="checkbox"
+                        checked={ruleArchive}
+                        onChange={(e) => {
+                          setRuleArchive(e.target.checked);
+                          if (e.target.checked) setRuleTrash(false);
+                        }}
+                      />
+                      Archive
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <input
+                        type="checkbox"
+                        checked={ruleTrash}
+                        onChange={(e) => {
+                          setRuleTrash(e.target.checked);
+                          if (e.target.checked) setRuleArchive(false);
+                        }}
+                      />
+                      Move to Trash
+                    </label>
+                  </div>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={ruleBusy || !ruleName.trim()}
+                    onClick={handleCreateRule}
+                  >
+                    + Add Rule
+                  </button>
+                </div>
+              </div>
             </>
           )}
 

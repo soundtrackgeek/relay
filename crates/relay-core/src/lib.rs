@@ -8,6 +8,7 @@ pub mod mime;
 pub mod models;
 pub mod oauth;
 pub mod providers;
+pub mod rules;
 pub mod secrets;
 pub mod smtp_client;
 

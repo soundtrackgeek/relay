@@ -1,9 +1,10 @@
 use crate::updater::{self, UpdateStatus};
 use crate::AppState;
 use relay_core::{
-    oauth, Account, AccountSyncResult, AccountWithStats, AgyStatus, AppSettings, Draft, Folder,
-    MessageDetail, MessageFilter, MessageSummary, NewAccountInput, SaveDraftInput, SearchRequest,
-    SendEmailInput, SendEmailResult, SyncReport,
+    oauth, Account, AccountSyncResult, AccountWithStats, AgyStatus, AppSettings, CreateRuleInput,
+    Draft, EmailRule, Folder, MessageDetail, MessageFilter, MessageSummary, NewAccountInput,
+    RunRulesReport, SaveDraftInput, SearchRequest, SendEmailInput, SendEmailResult, SyncReport,
+    UpdateRuleInput,
 };
 use serde::Serialize;
 use std::fs;
@@ -115,6 +116,101 @@ pub fn list_folders(
     state
         .engine
         .list_folders(account_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_folder(
+    account_id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<Folder, String> {
+    state
+        .engine
+        .create_folder(&account_id, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rename_folder(
+    account_id: String,
+    folder: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<Folder, String> {
+    state
+        .engine
+        .rename_folder(&account_id, &folder, &new_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    account_id: String,
+    folder: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    state
+        .engine
+        .delete_folder(&account_id, &folder)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// -------------------------------------------------------------------------
+// Rules (automated email filters)
+// -------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_rules(
+    account_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<EmailRule>, String> {
+    state
+        .engine
+        .list_rules(account_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_rule(
+    input: CreateRuleInput,
+    state: State<'_, AppState>,
+) -> Result<EmailRule, String> {
+    state.engine.create_rule(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_rule(
+    rule_id: String,
+    input: UpdateRuleInput,
+    state: State<'_, AppState>,
+) -> Result<EmailRule, String> {
+    state
+        .engine
+        .update_rule(&rule_id, input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_rule(rule_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.delete_rule(&rule_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_rules(
+    rule_id: Option<String>,
+    account_id: Option<String>,
+    dry_run: bool,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<RunRulesReport, String> {
+    state
+        .engine
+        .run_rules(rule_id.as_deref(), account_id.as_deref(), dry_run, limit)
+        .await
         .map_err(|e| e.to_string())
 }
 

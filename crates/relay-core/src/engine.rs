@@ -5,12 +5,14 @@ use crate::imap_client;
 use crate::mime::extract_attachment_bytes;
 use crate::models::{
     Account, AccountSyncResult, AccountWithStats, AgyStatus, AppSettings, AttachmentData,
-    AuthMethod, Draft, Folder, FolderRole, InboxSummary, MailboxStats, MessageDetail,
-    MessageFilter, MessageSummary, NewAccountInput, ProviderKind, SaveDraftInput, SearchRequest,
-    SendEmailInput, SendEmailResult, SyncReport,
+    AuthMethod, CreateRuleInput, Draft, EmailRule, Folder, FolderRole, InboxSummary, MailboxStats,
+    MessageDetail, MessageFilter, MessageSummary, NewAccountInput, ProviderKind, RuleMatchPreview,
+    RunRulesReport, SaveDraftInput, SearchRequest, SendEmailInput, SendEmailResult, SyncReport,
+    UpdateRuleInput,
 };
 use crate::oauth;
-use crate::providers::preset_for;
+use crate::providers::{classify_folder_role, clean_display_name, preset_for};
+use crate::rules;
 use crate::secrets::{
     oauth_client_secret_key, oauth_refresh_key, password_key, KeyringSecretStore, SecretStore,
 };
@@ -324,6 +326,363 @@ impl RelayEngine {
         self.db.list_folders(aid.as_deref())
     }
 
+    pub async fn create_folder(&self, account_selector: &str, name: &str) -> Result<Folder> {
+        let clean_name = validate_folder_name(name)?;
+        let account = self.resolve_account(account_selector)?;
+
+        // Return existing folder if already cached locally with the same remote/display name.
+        if let Some(existing) = self.db.find_folder_by_selector(&account.id, &clean_name)? {
+            if existing.remote_name.eq_ignore_ascii_case(&clean_name)
+                || existing.display_name.eq_ignore_ascii_case(&clean_name)
+            {
+                return Ok(existing);
+            }
+        }
+
+        let secret = self.resolve_auth_secret(&account).await?;
+        let acc_clone = account.clone();
+        let name_clone = clean_name.clone();
+        tokio::task::spawn_blocking(move || {
+            imap_client::create_folder_remote(&acc_clone, &secret, &name_clone)
+        })
+        .await
+        .map_err(|e| RelayError::Other(e.to_string()))??;
+
+        let role = classify_folder_role(&clean_name, &[]);
+        let display_name = clean_display_name(&clean_name);
+        self.db
+            .upsert_folder(&account.id, &clean_name, &display_name, role, "/")
+    }
+
+    pub async fn rename_folder(
+        &self,
+        account_selector: &str,
+        folder_selector: &str,
+        new_name: &str,
+    ) -> Result<Folder> {
+        let clean_new = validate_folder_name(new_name)?;
+        let account = self.resolve_account(account_selector)?;
+        let folder = self
+            .db
+            .find_folder_by_selector(&account.id, folder_selector)?
+            .ok_or_else(|| {
+                RelayError::NotFound(format!(
+                    "Folder '{folder_selector}' not found in account {}",
+                    account.email
+                ))
+            })?;
+
+        if folder.role != FolderRole::Custom {
+            return Err(RelayError::InvalidInput(format!(
+                "Cannot rename system folder '{}' ({}). Only custom folders/labels can be renamed.",
+                folder.display_name, folder.role
+            )));
+        }
+
+        let secret = self.resolve_auth_secret(&account).await?;
+        let old_remote = folder.remote_name.clone();
+        let new_remote = clean_new.clone();
+        let acc_clone = account.clone();
+        tokio::task::spawn_blocking(move || {
+            imap_client::rename_folder_remote(&acc_clone, &secret, &old_remote, &new_remote)
+        })
+        .await
+        .map_err(|e| RelayError::Other(e.to_string()))??;
+
+        let new_role = classify_folder_role(&clean_new, &[]);
+        let new_display = clean_display_name(&clean_new);
+        self.db
+            .rename_folder_local(&folder.id, &clean_new, &new_display, new_role)
+    }
+
+    pub async fn delete_folder(
+        &self,
+        account_selector: &str,
+        folder_selector: &str,
+    ) -> Result<bool> {
+        let account = self.resolve_account(account_selector)?;
+        let folder = self
+            .db
+            .find_folder_by_selector(&account.id, folder_selector)?
+            .ok_or_else(|| {
+                RelayError::NotFound(format!(
+                    "Folder '{folder_selector}' not found in account {}",
+                    account.email
+                ))
+            })?;
+
+        if folder.role != FolderRole::Custom {
+            return Err(RelayError::InvalidInput(format!(
+                "Cannot delete system folder '{}' ({}). Only custom folders/labels can be deleted.",
+                folder.display_name, folder.role
+            )));
+        }
+
+        let secret = self.resolve_auth_secret(&account).await?;
+        let remote_name = folder.remote_name.clone();
+        let acc_clone = account.clone();
+        tokio::task::spawn_blocking(move || {
+            imap_client::delete_folder_remote(&acc_clone, &secret, &remote_name)
+        })
+        .await
+        .map_err(|e| RelayError::Other(e.to_string()))??;
+
+        self.db.delete_folder_local(&folder.id)
+    }
+
+    // ---------------------------------------------------------------------
+    // Rules (automated email filters)
+    // ---------------------------------------------------------------------
+
+    pub fn list_rules(&self, account_selector: Option<&str>) -> Result<Vec<EmailRule>> {
+        if let Some(sel) = account_selector {
+            let acc = self.resolve_account(sel)?;
+            self.db.list_rules(Some(&acc.id), true)
+        } else {
+            self.db.list_rules(None, true)
+        }
+    }
+
+    pub fn create_rule(&self, mut input: CreateRuleInput) -> Result<EmailRule> {
+        input.name = input.name.trim().to_string();
+        rules::validate_rule(&input.name, &input.conditions, &input.actions)?;
+
+        let account_id = if let Some(ref sel) = input.account_id {
+            let trimmed = sel.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(self.resolve_account(trimmed)?.id)
+            }
+        } else {
+            None
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let rule = EmailRule {
+            id: Uuid::new_v4().to_string(),
+            name: input.name,
+            account_id,
+            enabled: input.enabled,
+            priority: input.priority,
+            stop_processing: input.stop_processing,
+            match_mode: input.match_mode,
+            conditions: input.conditions,
+            actions: input.actions,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.db.insert_rule(&rule)
+    }
+
+    pub fn update_rule(&self, rule_id: &str, input: UpdateRuleInput) -> Result<EmailRule> {
+        let mut rule = self
+            .db
+            .get_rule(rule_id)?
+            .ok_or_else(|| RelayError::NotFound(format!("Rule '{rule_id}' not found")))?;
+
+        if let Some(name) = input.name {
+            rule.name = name.trim().to_string();
+        }
+        if let Some(acc_opt) = input.account_id {
+            rule.account_id = match acc_opt {
+                Some(sel) if !sel.trim().is_empty() => Some(self.resolve_account(sel.trim())?.id),
+                _ => None,
+            };
+        }
+        if let Some(enabled) = input.enabled {
+            rule.enabled = enabled;
+        }
+        if let Some(priority) = input.priority {
+            rule.priority = priority;
+        }
+        if let Some(stop) = input.stop_processing {
+            rule.stop_processing = stop;
+        }
+        if let Some(mode) = input.match_mode {
+            rule.match_mode = mode;
+        }
+        if let Some(conditions) = input.conditions {
+            rule.conditions = conditions;
+        }
+        if let Some(actions) = input.actions {
+            rule.actions = actions;
+        }
+
+        rules::validate_rule(&rule.name, &rule.conditions, &rule.actions)?;
+        rule.updated_at = Utc::now().to_rfc3339();
+        self.db.update_rule(&rule)
+    }
+
+    pub fn delete_rule(&self, rule_id: &str) -> Result<bool> {
+        self.db.delete_rule(rule_id)
+    }
+
+    pub async fn run_rules(
+        &self,
+        rule_id: Option<&str>,
+        account_selector: Option<&str>,
+        dry_run: bool,
+        limit: Option<usize>,
+    ) -> Result<RunRulesReport> {
+        let resolved_account_id = if let Some(sel) = account_selector {
+            Some(self.resolve_account(sel)?.id)
+        } else {
+            None
+        };
+
+        let rules_to_run: Vec<EmailRule> = if let Some(rid) = rule_id {
+            let rule = self
+                .db
+                .get_rule(rid)?
+                .ok_or_else(|| RelayError::NotFound(format!("Rule '{rid}' not found")))?;
+            vec![rule]
+        } else {
+            self.db
+                .list_rules(resolved_account_id.as_deref(), true)?
+                .into_iter()
+                .filter(|r| r.enabled)
+                .collect()
+        };
+
+        if rules_to_run.is_empty() {
+            return Ok(RunRulesReport {
+                dry_run,
+                rules_evaluated: 0,
+                messages_scanned: 0,
+                matches: vec![],
+                applied_count: 0,
+                error_count: 0,
+            });
+        }
+
+        let scan_limit = limit.unwrap_or(200).min(1000);
+        let filter = MessageFilter {
+            account_id: resolved_account_id,
+            limit: Some(scan_limit),
+            ..Default::default()
+        };
+        let summaries = self.db.list_messages(&filter)?;
+        let mut details = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            if let Some(d) = self.db.get_message_detail(&s.id)? {
+                details.push(d);
+            }
+        }
+
+        Ok(self
+            .apply_rules_to_messages(&rules_to_run, &details, dry_run)
+            .await)
+    }
+
+    async fn apply_rules_to_messages(
+        &self,
+        rules_list: &[EmailRule],
+        messages: &[MessageDetail],
+        dry_run: bool,
+    ) -> RunRulesReport {
+        let mut matches = Vec::new();
+        let mut applied_count = 0usize;
+        let mut error_count = 0usize;
+
+        for msg in messages {
+            for rule in rules_list {
+                if !rules::rule_matches_message(rule, msg) {
+                    continue;
+                }
+
+                let planned = rules::describe_actions(&rule.actions);
+                let mut applied = false;
+                let mut err_text = None;
+                let mut moved_or_deleted = false;
+
+                if !dry_run {
+                    let action_res: Result<bool> = async {
+                        let is_read_opt = if rule.actions.mark_read {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        let is_starred_opt = if rule.actions.mark_starred {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        if is_read_opt.is_some() || is_starred_opt.is_some() {
+                            self.mark_message(&msg.summary.id, is_read_opt, is_starred_opt)
+                                .await?;
+                        }
+
+                        if rule.actions.move_to_trash {
+                            self.delete_message(&msg.summary.id, false).await?;
+                            Ok(true)
+                        } else if let Some(ref dest) = rule.actions.move_to_folder {
+                            let dest_trimmed = dest.trim();
+                            if !dest_trimmed.is_empty() {
+                                // Auto-create destination folder/label if it doesn't exist yet.
+                                if self
+                                    .db
+                                    .find_folder_by_selector(&msg.summary.account_id, dest_trimmed)?
+                                    .is_none()
+                                {
+                                    self.create_folder(&msg.summary.account_id, dest_trimmed)
+                                        .await?;
+                                }
+                                self.move_message(&msg.summary.id, dest_trimmed).await?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else if rule.actions.archive {
+                            self.archive_message(&msg.summary.id).await?;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    .await;
+
+                    match action_res {
+                        Ok(did_move) => {
+                            applied = true;
+                            applied_count += 1;
+                            moved_or_deleted = did_move;
+                        }
+                        Err(e) => {
+                            error_count += 1;
+                            err_text = Some(e.to_string());
+                        }
+                    }
+                }
+
+                matches.push(RuleMatchPreview {
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    message_id: msg.summary.id.clone(),
+                    account_email: msg.summary.account_email.clone(),
+                    subject: msg.summary.subject.clone(),
+                    from_email: msg.summary.from_email.clone(),
+                    actions_planned: planned,
+                    applied,
+                    error: err_text,
+                });
+
+                if moved_or_deleted || rule.stop_processing {
+                    break;
+                }
+            }
+        }
+
+        RunRulesReport {
+            dry_run,
+            rules_evaluated: rules_list.len(),
+            messages_scanned: messages.len(),
+            matches,
+            applied_count,
+            error_count,
+        }
+    }
+
     pub async fn sync_all(&self, limit_override: Option<usize>) -> Result<SyncReport> {
         let accounts = self.db.list_accounts()?;
         let mut results = Vec::with_capacity(accounts.len());
@@ -357,6 +716,7 @@ impl RelayEngine {
                     folders_synced: 0,
                     new_messages: 0,
                     flags_updated: 0,
+                    rules_applied: 0,
                     error: Some(e.to_string()),
                 }
             }
@@ -365,7 +725,7 @@ impl RelayEngine {
         let settings = self.get_settings().unwrap_or_default();
         let initial_limit = limit_override.unwrap_or(settings.initial_sync_limit);
 
-        let result: Result<(usize, usize, usize)> = async {
+        let result: Result<(usize, usize, usize, Vec<String>)> = async {
             let secret = self.resolve_auth_secret(&account).await?;
             let acc_for_folders = account.clone();
             let secret_for_folders = secret.clone();
@@ -417,7 +777,7 @@ impl RelayEngine {
             };
 
             if targets.is_empty() {
-                return Ok((0, 0, 0));
+                return Ok((0, 0, 0, Vec::new()));
             }
 
             let db_clone = self.db.clone();
@@ -438,7 +798,27 @@ impl RelayEngine {
 
         let now = Utc::now().to_rfc3339();
         match result {
-            Ok((folders_synced, new_messages, flags_updated)) => {
+            Ok((folders_synced, new_messages, flags_updated, new_message_ids)) => {
+                let mut rules_applied = 0usize;
+                if !new_message_ids.is_empty() {
+                    if let Ok(enabled_rules) = self.db.list_rules(Some(&account.id), true) {
+                        let active: Vec<EmailRule> =
+                            enabled_rules.into_iter().filter(|r| r.enabled).collect();
+                        if !active.is_empty() {
+                            let mut details = Vec::with_capacity(new_message_ids.len());
+                            for mid in &new_message_ids {
+                                if let Ok(Some(d)) = self.db.get_message_detail(mid) {
+                                    details.push(d);
+                                }
+                            }
+                            if !details.is_empty() {
+                                let report =
+                                    self.apply_rules_to_messages(&active, &details, false).await;
+                                rules_applied = report.applied_count;
+                            }
+                        }
+                    }
+                }
                 let _ = self
                     .db
                     .update_account_sync_status(&account.id, Some(&now), None);
@@ -448,6 +828,7 @@ impl RelayEngine {
                     folders_synced,
                     new_messages,
                     flags_updated,
+                    rules_applied,
                     error: None,
                 }
             }
@@ -462,6 +843,7 @@ impl RelayEngine {
                     folders_synced: 0,
                     new_messages: 0,
                     flags_updated: 0,
+                    rules_applied: 0,
                     error: Some(err_msg),
                 }
             }
@@ -791,4 +1173,23 @@ impl RelayEngine {
         .await
         .map_err(|e| RelayError::Other(e.to_string()))?
     }
+}
+
+fn validate_folder_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(RelayError::InvalidInput(
+            "Folder/label name cannot be empty.".to_string(),
+        ));
+    }
+    if trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('*')
+        || trimmed.contains('%')
+    {
+        return Err(RelayError::InvalidInput(
+            "Folder/label name cannot contain line breaks, '*', or '%'.".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }

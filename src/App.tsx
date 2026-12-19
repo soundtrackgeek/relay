@@ -476,6 +476,18 @@ export function App() {
             setSelectedMessage(null);
             setThread([]);
             setAiSummary(null);
+            if (v.kind === "folder" && v.accountId && v.folderId && v.folderRole === "custom") {
+              const target = folders.find((f) => f.id === v.folderId);
+              if (target && target.last_synced_uid === 0) {
+                api
+                  .syncAccount(v.accountId, target.remote_name)
+                  .then(() => {
+                    refreshMetadata();
+                    refreshMessages();
+                  })
+                  .catch(() => {});
+              }
+            }
           }}
           onCompose={() =>
             setComposeSeed({
@@ -485,6 +497,15 @@ export function App() {
           onAddAccount={() => setAccountModalProvider("gmail")}
           onSync={handleSync}
           onOpenSettings={(tab = "general") => setSettingsTab(tab)}
+          onCreateFolder={async (accountId, name) => {
+            try {
+              await api.createFolder(accountId, name);
+              await refreshMetadata();
+              pushToast(`Created folder "${name}"`);
+            } catch (e) {
+              pushToast(`Failed to create folder: ${e}`);
+            }
+          }}
           onToggleAi={() => setShowAiDrawer((v) => !v)}
           onCheckUpdate={handleCheckUpdate}
         />
@@ -620,6 +641,7 @@ export function App() {
           initialTab={settingsTab}
           settings={settings}
           accounts={accounts}
+          folders={folders}
           updateStatus={updateStatus}
           appInfo={appInfo}
           onClose={() => setSettingsTab(null)}

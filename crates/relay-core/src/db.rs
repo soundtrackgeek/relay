@@ -1,8 +1,8 @@
 use crate::error::{RelayError, Result};
 use crate::models::{
-    Account, AccountWithStats, AttachmentMeta, Draft, Folder, FolderRole, InboxSummary,
-    MailboxStats, MessageDetail, MessageFilter, MessageSummary, ProviderKind, SaveDraftInput,
-    SearchRequest,
+    Account, AccountWithStats, AttachmentMeta, Draft, EmailRule, Folder, FolderRole, InboxSummary,
+    MailboxStats, MessageDetail, MessageFilter, MessageSummary, ProviderKind, RuleMatchMode,
+    SaveDraftInput, SearchRequest,
 };
 use crate::providers::folder_sort_rank;
 use chrono::Utc;
@@ -178,6 +178,23 @@ impl Database {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                account_id TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 100,
+                stop_processing INTEGER NOT NULL DEFAULT 0,
+                match_mode TEXT NOT NULL DEFAULT 'all',
+                conditions_json TEXT NOT NULL,
+                actions_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rules_priority ON rules(priority ASC, created_at ASC);
 
             CREATE INDEX IF NOT EXISTS idx_messages_account_date ON messages(account_id, date_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder_id, date_ts DESC);
@@ -506,6 +523,33 @@ impl Database {
             params![count, folder_id],
         )?;
         Ok(count as u64)
+    }
+
+    pub fn rename_folder_local(
+        &self,
+        folder_id: &str,
+        new_remote_name: &str,
+        new_display_name: &str,
+        new_role: FolderRole,
+    ) -> Result<Folder> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE folders SET remote_name = ?1, display_name = ?2, role = ?3 WHERE id = ?4",
+            params![new_remote_name, new_display_name, new_role.to_string(), folder_id],
+        )?;
+        let folder = conn.query_row(
+            "SELECT id, account_id, remote_name, display_name, role, delimiter, uid_validity, last_synced_uid, unread_count
+             FROM folders WHERE id = ?1",
+            params![folder_id],
+            row_to_folder,
+        )?;
+        Ok(folder)
+    }
+
+    pub fn delete_folder_local(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+        Ok(changed > 0)
     }
 
     pub fn clear_folder_messages(&self, folder_id: &str) -> Result<()> {
@@ -1130,6 +1174,133 @@ impl Database {
     }
 
     // ---------------------------------------------------------------------
+    // Rules
+    // ---------------------------------------------------------------------
+
+    pub fn insert_rule(&self, rule: &EmailRule) -> Result<EmailRule> {
+        let conn = self.lock();
+        let conditions_json = serde_json::to_string(&rule.conditions)?;
+        let actions_json = serde_json::to_string(&rule.actions)?;
+        conn.execute(
+            "INSERT INTO rules (
+                id, name, account_id, enabled, priority, stop_processing,
+                match_mode, conditions_json, actions_json, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                rule.id,
+                rule.name,
+                rule.account_id,
+                if rule.enabled { 1 } else { 0 },
+                rule.priority,
+                if rule.stop_processing { 1 } else { 0 },
+                rule.match_mode.to_string(),
+                conditions_json,
+                actions_json,
+                rule.created_at,
+                rule.updated_at,
+            ],
+        )?;
+        Ok(rule.clone())
+    }
+
+    pub fn list_rules(
+        &self,
+        account_id: Option<&str>,
+        include_global: bool,
+    ) -> Result<Vec<EmailRule>> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Some(aid) = account_id {
+            if include_global {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, account_id, enabled, priority, stop_processing,
+                            match_mode, conditions_json, actions_json, created_at, updated_at
+                     FROM rules
+                     WHERE account_id = ?1 OR account_id IS NULL
+                     ORDER BY priority ASC, created_at ASC",
+                )?;
+                for row in stmt.query_map(params![aid], row_to_rule)? {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, account_id, enabled, priority, stop_processing,
+                            match_mode, conditions_json, actions_json, created_at, updated_at
+                     FROM rules
+                     WHERE account_id = ?1
+                     ORDER BY priority ASC, created_at ASC",
+                )?;
+                for row in stmt.query_map(params![aid], row_to_rule)? {
+                    out.push(row?);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, account_id, enabled, priority, stop_processing,
+                        match_mode, conditions_json, actions_json, created_at, updated_at
+                 FROM rules
+                 ORDER BY priority ASC, created_at ASC",
+            )?;
+            for row in stmt.query_map([], row_to_rule)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_rule(&self, rule_id: &str) -> Result<Option<EmailRule>> {
+        let conn = self.lock();
+        let rule = conn
+            .query_row(
+                "SELECT id, name, account_id, enabled, priority, stop_processing,
+                        match_mode, conditions_json, actions_json, created_at, updated_at
+                 FROM rules WHERE id = ?1",
+                params![rule_id],
+                row_to_rule,
+            )
+            .optional()?;
+        Ok(rule)
+    }
+
+    pub fn update_rule(&self, rule: &EmailRule) -> Result<EmailRule> {
+        let conn = self.lock();
+        let conditions_json = serde_json::to_string(&rule.conditions)?;
+        let actions_json = serde_json::to_string(&rule.actions)?;
+        conn.execute(
+            "UPDATE rules SET
+                name = ?1,
+                account_id = ?2,
+                enabled = ?3,
+                priority = ?4,
+                stop_processing = ?5,
+                match_mode = ?6,
+                conditions_json = ?7,
+                actions_json = ?8,
+                updated_at = ?9
+             WHERE id = ?10",
+            params![
+                rule.name,
+                rule.account_id,
+                if rule.enabled { 1 } else { 0 },
+                rule.priority,
+                if rule.stop_processing { 1 } else { 0 },
+                rule.match_mode.to_string(),
+                conditions_json,
+                actions_json,
+                rule.updated_at,
+                rule.id,
+            ],
+        )?;
+        Ok(rule.clone())
+    }
+
+    pub fn delete_rule(&self, rule_id: &str) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute("DELETE FROM rules WHERE id = ?1", params![rule_id])?;
+        Ok(changed > 0)
+    }
+
+    // ---------------------------------------------------------------------
     // Stats & summary
     // ---------------------------------------------------------------------
 
@@ -1298,6 +1469,25 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
         body_text: row.get(6)?,
         in_reply_to: row.get(7)?,
         references_header: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<EmailRule> {
+    let match_mode_str: String = row.get(6)?;
+    let conditions_json: String = row.get(7)?;
+    let actions_json: String = row.get(8)?;
+    Ok(EmailRule {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        account_id: row.get(2)?,
+        enabled: row.get::<_, i64>(3)? != 0,
+        priority: row.get(4)?,
+        stop_processing: row.get::<_, i64>(5)? != 0,
+        match_mode: RuleMatchMode::from_str(&match_mode_str).unwrap_or(RuleMatchMode::All),
+        conditions: serde_json::from_str(&conditions_json).unwrap_or_default(),
+        actions: serde_json::from_str(&actions_json).unwrap_or_default(),
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
     })
@@ -1487,5 +1677,83 @@ mod tests {
         assert_eq!(db.list_drafts(None).unwrap().len(), 1);
         assert!(db.delete_draft(&draft.id).unwrap());
         assert_eq!(db.list_drafts(None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn folder_rename_delete_and_rules_crud() {
+        use crate::models::{RuleActions, RuleConditions};
+
+        let db = Database::open_in_memory().unwrap();
+        let acc = sample_account();
+        db.insert_account(&acc).unwrap();
+
+        let custom = db
+            .upsert_folder(&acc.id, "Receipts", "Receipts", FolderRole::Custom, "/")
+            .unwrap();
+        let renamed = db
+            .rename_folder_local(&custom.id, "Finance/Receipts", "Finance/Receipts", FolderRole::Custom)
+            .unwrap();
+        assert_eq!(renamed.remote_name, "Finance/Receipts");
+        assert!(db.delete_folder_local(&custom.id).unwrap());
+        assert!(db.get_folder(&custom.id).unwrap().is_none());
+
+        let r1 = EmailRule {
+            id: "r-low".to_string(),
+            name: "Second".to_string(),
+            account_id: Some(acc.id.clone()),
+            enabled: true,
+            priority: 200,
+            stop_processing: false,
+            match_mode: RuleMatchMode::All,
+            conditions: RuleConditions {
+                from_contains: Some("news@".to_string()),
+                ..Default::default()
+            },
+            actions: RuleActions {
+                archive: true,
+                ..Default::default()
+            },
+            created_at: "2026-12-19T00:00:00Z".to_string(),
+            updated_at: "2026-12-19T00:00:00Z".to_string(),
+        };
+        let r2 = EmailRule {
+            id: "r-global".to_string(),
+            name: "First Global".to_string(),
+            account_id: None,
+            enabled: true,
+            priority: 50,
+            stop_processing: true,
+            match_mode: RuleMatchMode::Any,
+            conditions: RuleConditions {
+                subject_contains: Some("urgent".to_string()),
+                ..Default::default()
+            },
+            actions: RuleActions {
+                mark_starred: true,
+                ..Default::default()
+            },
+            created_at: "2026-12-19T00:00:00Z".to_string(),
+            updated_at: "2026-12-19T00:00:00Z".to_string(),
+        };
+        db.insert_rule(&r1).unwrap();
+        db.insert_rule(&r2).unwrap();
+
+        let listed = db.list_rules(Some(&acc.id), true).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "r-global");
+        assert_eq!(listed[1].id, "r-low");
+
+        let only_acc = db.list_rules(Some(&acc.id), false).unwrap();
+        assert_eq!(only_acc.len(), 1);
+        assert_eq!(only_acc[0].id, "r-low");
+
+        let mut updated = db.get_rule("r-low").unwrap().unwrap();
+        updated.enabled = false;
+        updated.name = "Second Disabled".to_string();
+        db.update_rule(&updated).unwrap();
+        assert!(!db.get_rule("r-low").unwrap().unwrap().enabled);
+
+        assert!(db.delete_rule("r-low").unwrap());
+        assert!(db.get_rule("r-low").unwrap().is_none());
     }
 }

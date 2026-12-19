@@ -1,10 +1,13 @@
+#![recursion_limit = "256"]
+
 mod mcp;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use relay_core::{
-    AuthMethod, FolderRole, MessageFilter, NewAccountInput, ProviderKind, RelayEngine,
-    SaveDraftInput, SearchRequest, SendEmailInput,
+    AuthMethod, CreateRuleInput, FolderRole, MessageFilter, NewAccountInput, ProviderKind,
+    RelayEngine, RuleActions, RuleConditions, RuleMatchMode, SaveDraftInput, SearchRequest,
+    SendEmailInput, UpdateRuleInput,
 };
 use serde::Serialize;
 use std::fs;
@@ -51,9 +54,15 @@ enum Commands {
         limit: Option<usize>,
     },
     /// List mailbox folders
+    /// List, create, rename, or delete mailbox folders/labels
     Folders {
         #[command(subcommand)]
         action: FoldersAction,
+    },
+    /// Manage automated email filter rules (run on every sync)
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
     },
     /// List, read, search, and organize messages
     Messages {
@@ -146,6 +155,89 @@ enum FoldersAction {
     List {
         #[arg(long)]
         account: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        name: String,
+    },
+    Rename {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+    },
+    Delete {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    List {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    #[allow(clippy::too_many_arguments)]
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value = "all")]
+        match_mode: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        has_attachments: Option<bool>,
+        #[arg(long)]
+        source_folder: Option<String>,
+        #[arg(long)]
+        move_to: Option<String>,
+        #[arg(long)]
+        archive: bool,
+        #[arg(long)]
+        mark_read: bool,
+        #[arg(long)]
+        mark_starred: bool,
+        #[arg(long)]
+        trash: bool,
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+        #[arg(long)]
+        stop_processing: bool,
+    },
+    Toggle {
+        id: String,
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+    },
+    Delete {
+        id: String,
+    },
+    Run {
+        #[arg(long)]
+        rule: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
     },
 }
 
@@ -389,6 +481,182 @@ async fn main() -> Result<()> {
                         println!(
                             "{}  [{}]  {}  (remote: {}, unread: {})",
                             f.id, f.role, f.display_name, f.remote_name, f.unread_count
+                        );
+                    }
+                }
+            }
+            FoldersAction::Create { account, name } => {
+                let folder = engine.create_folder(&account, &name).await?;
+                if cli.json {
+                    print_json(&folder)?;
+                } else {
+                    println!(
+                        "Created folder/label '{}' (id: {}, remote: {})",
+                        folder.display_name, folder.id, folder.remote_name
+                    );
+                }
+            }
+            FoldersAction::Rename { account, from, to } => {
+                let folder = engine.rename_folder(&account, &from, &to).await?;
+                if cli.json {
+                    print_json(&folder)?;
+                } else {
+                    println!(
+                        "Renamed folder '{}' to '{}' (remote: {})",
+                        from, folder.display_name, folder.remote_name
+                    );
+                }
+            }
+            FoldersAction::Delete { account, name } => {
+                let deleted = engine.delete_folder(&account, &name).await?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "deleted": deleted, "name": name }))?;
+                } else {
+                    println!("Deleted folder '{name}': {deleted}");
+                }
+            }
+        },
+        Commands::Rules { action } => match action {
+            RulesAction::List { account } => {
+                let rules = engine.list_rules(account.as_deref())?;
+                if cli.json {
+                    print_json(&rules)?;
+                } else if rules.is_empty() {
+                    println!("No filter rules configured yet. Use `relay-cli rules create`.");
+                } else {
+                    for r in rules {
+                        let status = if r.enabled { "ON " } else { "OFF" };
+                        let scope = r.account_id.as_deref().unwrap_or("all accounts");
+                        let acts = relay_core::rules::describe_actions(&r.actions).join(", ");
+                        println!(
+                            "[{status}] {}  p={}  {}  ({scope})  -> {acts}",
+                            r.id, r.priority, r.name
+                        );
+                    }
+                }
+            }
+            RulesAction::Create {
+                name,
+                account,
+                match_mode,
+                from,
+                to,
+                subject,
+                body,
+                has_attachments,
+                source_folder,
+                move_to,
+                archive,
+                mark_read,
+                mark_starred,
+                trash,
+                priority,
+                stop_processing,
+            } => {
+                let mode = RuleMatchMode::from_str(&match_mode).map_err(|e| anyhow!(e))?;
+                let source_folder_role = source_folder
+                    .as_deref()
+                    .and_then(|s| FolderRole::from_str(s).ok());
+                let rule = engine.create_rule(CreateRuleInput {
+                    name,
+                    account_id: account,
+                    enabled: true,
+                    priority,
+                    stop_processing,
+                    match_mode: mode,
+                    conditions: RuleConditions {
+                        from_contains: from,
+                        to_contains: to,
+                        subject_contains: subject,
+                        body_contains: body,
+                        has_attachments,
+                        source_folder_role,
+                    },
+                    actions: RuleActions {
+                        move_to_folder: move_to,
+                        archive,
+                        mark_read,
+                        mark_starred,
+                        move_to_trash: trash,
+                    },
+                })?;
+                if cli.json {
+                    print_json(&rule)?;
+                } else {
+                    println!("Created rule '{}' ({})", rule.name, rule.id);
+                }
+            }
+            RulesAction::Toggle {
+                id,
+                enable,
+                disable,
+            } => {
+                let enabled = if enable {
+                    true
+                } else if disable {
+                    false
+                } else {
+                    return Err(anyhow!("Specify either --enable or --disable."));
+                };
+                let rule = engine.update_rule(
+                    &id,
+                    UpdateRuleInput {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    },
+                )?;
+                if cli.json {
+                    print_json(&rule)?;
+                } else {
+                    println!(
+                        "Rule '{}' is now {}.",
+                        rule.name,
+                        if rule.enabled { "enabled" } else { "disabled" }
+                    );
+                }
+            }
+            RulesAction::Delete { id } => {
+                let deleted = engine.delete_rule(&id)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "deleted": deleted, "id": id }))?;
+                } else {
+                    println!("Deleted rule '{id}': {deleted}");
+                }
+            }
+            RulesAction::Run {
+                rule,
+                account,
+                dry_run,
+                limit,
+            } => {
+                let report = engine
+                    .run_rules(rule.as_deref(), account.as_deref(), dry_run, Some(limit))
+                    .await?;
+                if cli.json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "{} rules={} scanned={} matched={} applied={} errors={}",
+                        if report.dry_run { "DRY-RUN" } else { "RUN" },
+                        report.rules_evaluated,
+                        report.messages_scanned,
+                        report.matches.len(),
+                        report.applied_count,
+                        report.error_count
+                    );
+                    for m in &report.matches {
+                        println!(
+                            "  • [{}] {} — {} ({})",
+                            m.rule_name,
+                            m.subject,
+                            m.actions_planned.join(", "),
+                            if m.applied {
+                                "applied"
+                            } else if m.error.is_some() {
+                                "error"
+                            } else {
+                                "preview"
+                            }
                         );
                     }
                 }

@@ -35,6 +35,7 @@ pub struct RemoteFolder {
 pub struct FolderSyncDelta {
     pub new_messages: usize,
     pub flags_updated: usize,
+    pub new_message_ids: Vec<String>,
 }
 
 fn connect_session(account: &Account, secret: &str) -> Result<ImapSession> {
@@ -126,21 +127,23 @@ pub fn sync_multiple_folders_blocking(
     folders: &[Folder],
     db: &Database,
     initial_limit: usize,
-) -> Result<(usize, usize, usize)> {
+) -> Result<(usize, usize, usize, Vec<String>)> {
     let mut session = connect_session(account, secret)?;
     let mut synced_folders = 0usize;
     let mut total_new = 0usize;
     let mut total_flags = 0usize;
+    let mut new_ids = Vec::new();
 
     for folder in folders {
         let delta = sync_folder_with_session(&mut session, account, folder, db, initial_limit)?;
         synced_folders += 1;
         total_new += delta.new_messages;
         total_flags += delta.flags_updated;
+        new_ids.extend(delta.new_message_ids);
     }
 
     let _ = session.logout();
-    Ok((synced_folders, total_new, total_flags))
+    Ok((synced_folders, total_new, total_flags, new_ids))
 }
 
 fn sync_folder_with_session(
@@ -215,7 +218,7 @@ fn sync_folder_with_session(
             };
 
             let size_bytes = fetch.size.unwrap_or(raw_body.len() as u32) as u64;
-            db.upsert_message_with_attachments(&UpsertMessageInput {
+            let msg_id = db.upsert_message_with_attachments(&UpsertMessageInput {
                 account_id: account.id.clone(),
                 folder_id: folder.id.clone(),
                 uid,
@@ -240,6 +243,7 @@ fn sync_folder_with_session(
                 size_bytes,
                 attachments: parsed.attachments,
             })?;
+            delta.new_message_ids.push(msg_id);
             delta.new_messages += 1;
         }
     }
@@ -400,6 +404,42 @@ pub fn append_to_sent_remote(
 ) -> Result<()> {
     let mut session = connect_session(account, secret)?;
     session.append(sent_remote_folder, raw_rfc822)?;
+    let _ = session.logout();
+    Ok(())
+}
+
+pub fn create_folder_remote(account: &Account, secret: &str, folder_name: &str) -> Result<()> {
+    let mut session = connect_session(account, secret)?;
+    session.create(folder_name).map_err(|e| {
+        RelayError::Imap(format!("Failed to create folder '{folder_name}': {e}"))
+    })?;
+    let _ = session.subscribe(folder_name);
+    let _ = session.logout();
+    Ok(())
+}
+
+pub fn rename_folder_remote(
+    account: &Account,
+    secret: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<()> {
+    let mut session = connect_session(account, secret)?;
+    session.rename(old_name, new_name).map_err(|e| {
+        RelayError::Imap(format!(
+            "Failed to rename folder '{old_name}' to '{new_name}': {e}"
+        ))
+    })?;
+    let _ = session.subscribe(new_name);
+    let _ = session.logout();
+    Ok(())
+}
+
+pub fn delete_folder_remote(account: &Account, secret: &str, folder_name: &str) -> Result<()> {
+    let mut session = connect_session(account, secret)?;
+    session.delete(folder_name).map_err(|e| {
+        RelayError::Imap(format!("Failed to delete folder '{folder_name}': {e}"))
+    })?;
     let _ = session.logout();
     Ok(())
 }

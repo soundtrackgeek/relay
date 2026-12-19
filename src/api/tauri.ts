@@ -8,17 +8,21 @@ import type {
   AgyStatus,
   AppInfo,
   AppSettings,
+  CreateRuleInput,
   Draft,
+  EmailRule,
   Folder,
   MessageDetail,
   MessageFilter,
   MessageSummary,
   NewAccountInput,
+  RunRulesReport,
   SaveDraftInput,
   SearchRequest,
   SendEmailInput,
   SendEmailResult,
   SyncReport,
+  UpdateRuleInput,
   UpdateStatus,
 } from "../types/relay";
 
@@ -48,6 +52,12 @@ export const api = {
   // Folders & Sync
   listFolders: (accountId?: string) =>
     invoke<Folder[]>("list_folders", { accountId: accountId || null }),
+  createFolder: (accountId: string, name: string) =>
+    invoke<Folder>("create_folder", { accountId, name }),
+  renameFolder: (accountId: string, folder: string, newName: string) =>
+    invoke<Folder>("rename_folder", { accountId, folder, newName }),
+  deleteFolder: (accountId: string, folder: string) =>
+    invoke<boolean>("delete_folder", { accountId, folder }),
   syncAll: (limit?: number) =>
     invoke<SyncReport>("sync_all", { limit: limit ?? null }),
   syncAccount: (accountId: string, folder?: string, limit?: number) =>
@@ -55,6 +65,30 @@ export const api = {
       accountId,
       folder: folder ?? null,
       limit: limit ?? null,
+    }),
+
+  // Rules (automated email filters)
+  listRules: (accountId?: string) =>
+    invoke<EmailRule[]>("list_rules", { accountId: accountId || null }),
+  createRule: (input: CreateRuleInput) =>
+    invoke<EmailRule>("create_rule", { input }),
+  updateRule: (ruleId: string, input: UpdateRuleInput) =>
+    invoke<EmailRule>("update_rule", { ruleId, input }),
+  deleteRule: (ruleId: string) =>
+    invoke<boolean>("delete_rule", { ruleId }),
+  runRules: (
+    options?: {
+      ruleId?: string;
+      accountId?: string;
+      dryRun?: boolean;
+      limit?: number;
+    },
+  ) =>
+    invoke<RunRulesReport>("run_rules", {
+      ruleId: options?.ruleId ?? null,
+      accountId: options?.accountId ?? null,
+      dryRun: options?.dryRun ?? false,
+      limit: options?.limit ?? null,
     }),
 
   // Messages & Search

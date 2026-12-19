@@ -38,7 +38,8 @@ interface SidebarProps {
   onCompose: () => void;
   onAddAccount: () => void;
   onSync: () => void;
-  onOpenSettings: (tab?: "accounts" | "general" | "updates" | "ai") => void;
+  onOpenSettings: (tab?: "accounts" | "general" | "rules" | "updates" | "ai") => void;
+  onCreateFolder: (accountId: string, name: string) => Promise<void>;
   onToggleAi: () => void;
   onCheckUpdate: () => void;
 }
@@ -79,10 +80,30 @@ export function Sidebar({
   onAddAccount,
   onSync,
   onOpenSettings,
+  onCreateFolder,
   onToggleAi,
   onCheckUpdate,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [addingFor, setAddingFor] = useState<string | null>(null);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+
+  const submitNewFolder = async (accountId: string) => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      setAddingFor(null);
+      return;
+    }
+    setCreatingFolder(true);
+    try {
+      await onCreateFolder(accountId, trimmed);
+      setNewFolderName("");
+      setAddingFor(null);
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
   const totalUnread = accounts.reduce((sum, a) => sum + a.unread_count, 0);
   const lastSync = accounts
     .map((a) => a.last_synced_at)
@@ -181,25 +202,71 @@ export function Sidebar({
           const accFolders = folders.filter((f) => f.account_id === acc.id);
           return (
             <div key={acc.id} className="account-group">
-              <button
-                className="account-group-header"
-                onClick={() => toggleAccount(acc.id)}
-                title={acc.email}
-              >
-                <span className="account-group-left">
-                  {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span
-                    className="provider-dot"
-                    style={{ background: providerColor(acc.provider) }}
-                  />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {acc.display_name || acc.email}
+              <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                <button
+                  className="account-group-header"
+                  style={{ flex: 1, minWidth: 0 }}
+                  onClick={() => toggleAccount(acc.id)}
+                  title={acc.email}
+                >
+                  <span className="account-group-left">
+                    {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span
+                      className="provider-dot"
+                      style={{ background: providerColor(acc.provider) }}
+                    />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {acc.display_name || acc.email}
+                    </span>
                   </span>
-                </span>
-                {acc.unread_count > 0 && (
-                  <span className="nav-badge">{acc.unread_count}</span>
-                )}
-              </button>
+                  {acc.unread_count > 0 && (
+                    <span className="nav-badge">{acc.unread_count}</span>
+                  )}
+                </button>
+                <button
+                  className="icon-btn"
+                  style={{ padding: 4, flexShrink: 0 }}
+                  title={`New folder / label in ${acc.display_name || acc.email}`}
+                  onClick={() => {
+                    setAddingFor((cur) => (cur === acc.id ? null : acc.id));
+                    setNewFolderName("");
+                    if (collapsed[acc.id]) {
+                      setCollapsed((prev) => ({ ...prev, [acc.id]: false }));
+                    }
+                  }}
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+
+              {addingFor === acc.id && (
+                <div style={{ padding: "4px 6px 6px 14px", display: "flex", gap: 4 }}>
+                  <input
+                    className="input"
+                    style={{ padding: "4px 7px", fontSize: 12 }}
+                    placeholder="New folder / label…"
+                    value={newFolderName}
+                    autoFocus
+                    disabled={creatingFolder}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") submitNewFolder(acc.id);
+                      if (e.key === "Escape") {
+                        setAddingFor(null);
+                        setNewFolderName("");
+                      }
+                    }}
+                  />
+                  <button
+                    className="btn btn-primary btn-sm"
+                    style={{ padding: "4px 8px" }}
+                    disabled={creatingFolder || !newFolderName.trim()}
+                    onClick={() => submitNewFolder(acc.id)}
+                  >
+                    Add
+                  </button>
+                </div>
+              )}
 
               {isOpen && (
                 <div className="folder-sublist">

@@ -329,7 +329,131 @@ pub struct AccountSyncResult {
     pub folders_synced: usize,
     pub new_messages: usize,
     pub flags_updated: usize,
+    #[serde(default)]
+    pub rules_applied: usize,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleMatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl fmt::Display for RuleMatchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuleMatchMode::All => write!(f, "all"),
+            RuleMatchMode::Any => write!(f, "any"),
+        }
+    }
+}
+
+impl FromStr for RuleMatchMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "and" => Ok(RuleMatchMode::All),
+            "any" | "or" => Ok(RuleMatchMode::Any),
+            other => Err(format!("Unknown match_mode '{other}'. Expected 'all' or 'any'.")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleConditions {
+    pub from_contains: Option<String>,
+    pub to_contains: Option<String>,
+    pub subject_contains: Option<String>,
+    pub body_contains: Option<String>,
+    pub has_attachments: Option<bool>,
+    pub source_folder_role: Option<FolderRole>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleActions {
+    pub move_to_folder: Option<String>,
+    #[serde(default)]
+    pub archive: bool,
+    #[serde(default)]
+    pub mark_read: bool,
+    #[serde(default)]
+    pub mark_starred: bool,
+    #[serde(default)]
+    pub move_to_trash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailRule {
+    pub id: String,
+    pub name: String,
+    pub account_id: Option<String>,
+    pub enabled: bool,
+    pub priority: i32,
+    pub stop_processing: bool,
+    pub match_mode: RuleMatchMode,
+    pub conditions: RuleConditions,
+    pub actions: RuleActions,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRuleInput {
+    pub name: String,
+    pub account_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_rule_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub stop_processing: bool,
+    #[serde(default)]
+    pub match_mode: RuleMatchMode,
+    pub conditions: RuleConditions,
+    pub actions: RuleActions,
+}
+
+fn default_rule_priority() -> i32 {
+    100
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRuleInput {
+    pub name: Option<String>,
+    pub account_id: Option<Option<String>>,
+    pub enabled: Option<bool>,
+    pub priority: Option<i32>,
+    pub stop_processing: Option<bool>,
+    pub match_mode: Option<RuleMatchMode>,
+    pub conditions: Option<RuleConditions>,
+    pub actions: Option<RuleActions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleMatchPreview {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub message_id: String,
+    pub account_email: String,
+    pub subject: String,
+    pub from_email: String,
+    pub actions_planned: Vec<String>,
+    pub applied: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRulesReport {
+    pub dry_run: bool,
+    pub rules_evaluated: usize,
+    pub messages_scanned: usize,
+    pub matches: Vec<RuleMatchPreview>,
+    pub applied_count: usize,
+    pub error_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

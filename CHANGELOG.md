@@ -5,6 +5,13 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-19
+
+### Added
+- **Native IMAP folder/label management**: `create_folder`, `rename_folder`, and `delete_folder` across `relay-core`, `relay-cli folders`, MCP tools (`delete_folder` guarded by `mcp_allow_delete`, system folders protected), Tauri commands, and inline `+` folder creation in the sidebar (auto-syncs newly selected custom folders).
+- **Relay Rules Engine (automated email filters)**: SQLite-backed rules matching `from`, `to`, `subject`, `body`, `has_attachments`, and folder role (`all`/`any` match mode) with actions `move_to_folder` (auto-creating missing folders/labels on IMAP), `archive`, `mark_read`, `mark_starred`, and `move_to_trash`. Enabled rules run automatically on every sync for both Gmail and Yahoo Mail, plus retroactive preview/execution (`dry_run: true`).
+- **Rules CLI, MCP & UI**: Added `relay-cli rules list|create|toggle|delete|run`, 8 new MCP tools (23 total) + `relay://rules` resource, and a new **Settings → Rules** tab with dry-run previews and one-click execution.
+
 ## [0.1.2] - 2026-12-19
 
 ### Changed

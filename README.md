@@ -81,7 +81,13 @@ relay-cli messages search "invoice" --json
 relay-cli messages read <message-id>
 relay-cli messages thread <message-id>
 
-# Organize & draft
+# Organize, folders/labels, filter rules & draft
+relay-cli folders create --account you@gmail.com --name "Finance/Receipts"
+relay-cli folders rename --account you@gmail.com --from "Finance/Receipts" --to "Receipts"
+relay-cli folders delete --account you@gmail.com --name "Receipts"
+relay-cli rules create --name "Receipts" --from "billing@" --subject "receipt" --move-to "Receipts" --mark-read
+relay-cli rules list --json
+relay-cli rules run --dry-run
 relay-cli messages mark <message-id> --read --star
 relay-cli messages archive <message-id>
 relay-cli drafts create --account you@gmail.com --to alice@example.com --subject "Hello" --body "Draft text"
@@ -95,13 +101,17 @@ relay-cli config set mcp_allow_send false
 
 ## AI Agent Integration (`agy` CLI + MCP)
 
-Relay exposes **15 MCP tools**, **3 resources + 2 URI templates**, and **3 prompts** over stdio (`relay-cli mcp`):
+Relay exposes **23 MCP tools**, **4 resources + 2 URI templates**, and **3 prompts** over stdio (`relay-cli mcp`):
 
-- **Tools**: `list_accounts`, `list_folders`, `sync_mail`, `get_inbox_summary`, `list_messages`, `search_messages`, `read_message`, `read_thread`, `mark_message`, `archive_message`, `move_message`, `delete_message`, `list_drafts`, `create_draft`, `send_email`
-- **Resources**: `relay://accounts`, `relay://inbox/unread`, `relay://stats`, `relay://message/{id}`, `relay://account/{id}/folders`
+- **Tools**: `list_accounts`, `list_folders`, `create_folder`, `rename_folder`, `delete_folder`, `list_rules`, `create_rule`, `update_rule`, `delete_rule`, `run_rules`, `sync_mail`, `get_inbox_summary`, `list_messages`, `search_messages`, `read_message`, `read_thread`, `mark_message`, `archive_message`, `move_message`, `delete_message`, `list_drafts`, `create_draft`, `send_email`
+- **Resources**: `relay://accounts`, `relay://inbox/unread`, `relay://stats`, `relay://rules`, `relay://message/{id}`, `relay://account/{id}/folders`
 - **Prompts**: `daily_briefing`, `triage_inbox`, `draft_reply`
 
-> **Safety defaults**: `mcp_allow_send` and `mcp_allow_delete` (permanent delete) are **off** by default. Agents can safely search, summarize, organize, move to Trash, and create drafts without sending emails unless you explicitly opt in via **Settings → AI & MCP** or `relay-cli config set mcp_allow_send true`.
+> **Safety defaults**: `mcp_allow_send` and `mcp_allow_delete` (permanent delete & `delete_folder`) are **off** by default. Agents can safely search, summarize, create folders/labels, manage/preview filter rules (auto-run on every sync), organize, move to Trash, and create drafts without sending emails unless you explicitly opt in via **Settings → AI & MCP** or `relay-cli config set mcp_allow_send true`.
+
+### Folders/Labels & Automated Rules
+- **Folders / Labels**: Create real Gmail labels (including nested `Finance/Receipts`) and Yahoo Mail folders natively via IMAP using the `+` button next to an account in the sidebar, `relay-cli folders create`, or the `create_folder` MCP tool. System folders (`INBOX`, `Sent`, `Drafts`, `Trash`, `Spam`, etc.) cannot be renamed or deleted.
+- **Filter Rules Engine**: Rules stored in SQLite run automatically on every IMAP sync for both Gmail and Yahoo Mail (pushing moves, stars, reads, archives, and trash actions back via IMAP, auto-creating missing destination folders). Manage and preview them in **Settings → Rules**, via `relay-cli rules`, or through MCP (`create_rule`, `list_rules`, `update_rule`, `delete_rule`, `run_rules` with `dry_run: true`).
 
 ### Register Relay in `agy` CLI
 

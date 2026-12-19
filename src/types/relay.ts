@@ -186,7 +186,84 @@ export interface AccountSyncResult {
   folders_synced: number;
   new_messages: number;
   flags_updated: number;
+  rules_applied?: number;
   error: string | null;
+}
+
+export type RuleMatchMode = "all" | "any";
+
+export interface RuleConditions {
+  from_contains?: string | null;
+  to_contains?: string | null;
+  subject_contains?: string | null;
+  body_contains?: string | null;
+  has_attachments?: boolean | null;
+  source_folder_role?: FolderRole | null;
+}
+
+export interface RuleActions {
+  move_to_folder?: string | null;
+  archive?: boolean;
+  mark_read?: boolean;
+  mark_starred?: boolean;
+  move_to_trash?: boolean;
+}
+
+export interface EmailRule {
+  id: string;
+  name: string;
+  account_id: string | null;
+  enabled: boolean;
+  priority: number;
+  stop_processing: boolean;
+  match_mode: RuleMatchMode;
+  conditions: RuleConditions;
+  actions: RuleActions;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateRuleInput {
+  name: string;
+  account_id?: string | null;
+  enabled?: boolean;
+  priority?: number;
+  stop_processing?: boolean;
+  match_mode?: RuleMatchMode;
+  conditions: RuleConditions;
+  actions: RuleActions;
+}
+
+export interface UpdateRuleInput {
+  name?: string;
+  account_id?: string | null;
+  enabled?: boolean;
+  priority?: number;
+  stop_processing?: boolean;
+  match_mode?: RuleMatchMode;
+  conditions?: RuleConditions;
+  actions?: RuleActions;
+}
+
+export interface RuleMatchPreview {
+  rule_id: string;
+  rule_name: string;
+  message_id: string;
+  account_email: string;
+  subject: string;
+  from_email: string;
+  actions_planned: string[];
+  applied: boolean;
+  error: string | null;
+}
+
+export interface RunRulesReport {
+  dry_run: boolean;
+  rules_evaluated: number;
+  messages_scanned: number;
+  matches: RuleMatchPreview[];
+  applied_count: number;
+  error_count: number;
 }
 
 export interface SyncReport {
