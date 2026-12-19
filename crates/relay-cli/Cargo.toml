@@ -1,0 +1,22 @@
+[package]
+name = "relay-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "relay-cli"
+path = "src/main.rs"
+
+[dependencies]
+relay-core = { path = "../relay-core" }
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

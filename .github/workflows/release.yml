@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag override (e.g. v0.1.0). Defaults to v<version> from Cargo/package.json.'
+        required: false
+        type: string
+      draft:
+        description: 'Create release as draft'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build relay-cli sidecar (release)
+        run: node scripts/prepare-sidecar.mjs --release
+
+      - name: Configure Tauri build overlays
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $args = "--config src-tauri/tauri.release.conf.json"
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            $args += " --config src-tauri/tauri.updater.conf.json"
+            Write-Host "Updater signing key detected: generating .sig and latest.json artifacts."
+          } else {
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret configured: building unsigned NSIS .exe installer."
+          }
+          "TAURI_ARGS=$args" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $tag = "${{ inputs.tag_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "v__VERSION__"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Tauri Windows installer & publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY || secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseName: Relay v__VERSION__
+          releaseBody: |
+            Windows installer (`Relay_x64-setup.exe`) and standalone CLI/MCP binary (`relay-cli-windows-x64.exe`).
+            See CHANGELOG.md for details.
+          releaseDraft: ${{ inputs.draft || false }}
+          prerelease: false
+          args: ${{ env.TAURI_ARGS }}
+
+      - name: Upload standalone relay-cli-windows-x64.exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $pkg = Get-Content package.json | ConvertFrom-Json
+          $tag = "${{ inputs.tag_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $tag = "v$($pkg.version)"
+            }
+          }
+          Copy-Item target/release/relay-cli.exe relay-cli-windows-x64.exe -Force
+          gh release upload $tag relay-cli-windows-x64.exe --clobber

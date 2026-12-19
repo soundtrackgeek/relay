@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to Relay will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-19
+
+### Added
+- **Cargo workspace** with `relay-core`, `relay-cli`, and `src-tauri` (`relay`) sharing one storage, sync, IMAP/SMTP, and OS keyring layer using Windows-friendly `native-tls`.
+- **Gmail & Yahoo Mail support** (plus custom IMAP/SMTP): preconfigured hosts/ports, App Password onboarding with direct links, optional Gmail OAuth2 (PKCE loopback flow), and secure storage in Windows Credential Manager (`keyring`).
+- **Fast local SQLite cache** with WAL mode (`busy_timeout = 5000`), `FTS5` full-text search (with punctuation-safe query quoting and `LIKE` fallback), thread grouping, HTML-to-plain-text extraction, attachments metadata & on-demand download, and local drafts.
+- **Tauri 2 + React 19 desktop app**: 3-pane UI with light/dark/system themes, unified inbox + per-account folders, instant debounced FTS5 search, sandboxed DOMPurify HTML viewer, compose/reply/forward modal, keyboard shortcuts (`j`/`k`, `/`, `c`, `r`, `e`, `s`), and background IMAP sync scheduler.
+- **Standalone CLI (`relay-cli`)** with `--json` output covering accounts, sync, folders, messages, search, threads, drafts, send (`--dry-run`), summary, config, `ask`, `setup-agy`, and `mcp`.
+- **Built-in MCP stdio server (`relay-cli mcp`)** implementing JSON-RPC 2.0 (`2024-11-05` & `2025-03-26`) with 15 tools, 3 resources + 2 URI templates, and 3 prompts, with safety guards (`mcp_allow_send` and `mcp_allow_delete` disabled by default).
+- **Antigravity (`agy`) integration**: automatic `agy` detection, one-click MCP registration, copyable CLI/JSON snippets, in-app **Ask agy** drawer, message summarization, and AI reply drafting.
+- **In-app updater**: checks GitHub Releases on startup (default `true`), every 30 minutes (configurable in **Settings → Updates**), and via manual **Check for Update** button; supports signed Tauri auto-install (`latest.json` + `.sig`) with clean GitHub Releases API fallback for unsigned dev builds.
+- **GitHub Actions workflows**: `.github/workflows/ci.yml` (frontend build, `cargo test`, `clippy`) and `.github/workflows/release.yml` (tag/manual Windows NSIS `.exe` installer + standalone `relay-cli-windows-x64.exe` release publishing).
+- **Project workflow rule** in `AGENTS.md` requiring `cargo clean` after each `git push` to reclaim disk space.

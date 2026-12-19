@@ -1,0 +1,26 @@
+# Rust / Tauri
+/target
+/src-tauri/target
+/src-tauri/binaries/*.exe
+/src-tauri/binaries/relay-cli-*
+/src-tauri/gen
+
+# Node / Frontend
+/node_modules
+/dist
+
+# Secrets / Signing keys
+*.key
+*.sig
+.env
+.env.*
+
+# Local databases / runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,33 @@
+{
+  "name": "relay",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "prepare-sidecar": "node scripts/prepare-sidecar.mjs",
+    "prepare-sidecar:release": "node scripts/prepare-sidecar.mjs --release",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "node scripts/prepare-sidecar.mjs --release && tauri build --config src-tauri/tauri.release.conf.json"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-opener": "^2.5.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "dompurify": "^3.2.0",
+    "lucide-react": "^1.0.0",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/dompurify": "^3.2.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^4",
+    "typescript": "^5.7",
+    "vite": "^6"
+  }
+}
