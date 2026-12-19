@@ -328,12 +328,18 @@ impl RelayEngine {
 
     pub async fn create_folder(&self, account_selector: &str, name: &str) -> Result<Folder> {
         let clean_name = validate_folder_name(name)?;
+        let wire_name = imap_client::encode_mutf7(&clean_name);
         let account = self.resolve_account(account_selector)?;
 
-        // Return existing folder if already cached locally with the same remote/display name.
-        if let Some(existing) = self.db.find_folder_by_selector(&account.id, &clean_name)? {
-            if existing.remote_name.eq_ignore_ascii_case(&clean_name)
-                || existing.display_name.eq_ignore_ascii_case(&clean_name)
+        // Return existing folder if already cached locally with a valid mUTF-7 remote name.
+        if let Some(existing) = self
+            .db
+            .find_folder_by_selector(&account.id, &wire_name)?
+            .or(self.db.find_folder_by_selector(&account.id, &clean_name)?)
+        {
+            if imap_client::is_valid_mutf7(&existing.remote_name)
+                && (existing.remote_name.eq_ignore_ascii_case(&wire_name)
+                    || existing.display_name.eq_ignore_ascii_case(&clean_name))
             {
                 return Ok(existing);
             }
@@ -341,17 +347,23 @@ impl RelayEngine {
 
         let secret = self.resolve_auth_secret(&account).await?;
         let acc_clone = account.clone();
-        let name_clone = clean_name.clone();
+        let name_clone = wire_name.clone();
         tokio::task::spawn_blocking(move || {
             imap_client::create_folder_remote(&acc_clone, &secret, &name_clone)
         })
         .await
         .map_err(|e| RelayError::Other(e.to_string()))??;
 
+        if wire_name != clean_name {
+            let _ = self
+                .db
+                .delete_empty_folder_by_remote_name(&account.id, &clean_name);
+        }
+
         let role = classify_folder_role(&clean_name, &[]);
         let display_name = clean_display_name(&clean_name);
         self.db
-            .upsert_folder(&account.id, &clean_name, &display_name, role, "/")
+            .upsert_folder(&account.id, &wire_name, &display_name, role, "/")
     }
 
     pub async fn rename_folder(
@@ -361,6 +373,7 @@ impl RelayEngine {
         new_name: &str,
     ) -> Result<Folder> {
         let clean_new = validate_folder_name(new_name)?;
+        let wire_new = imap_client::encode_mutf7(&clean_new);
         let account = self.resolve_account(account_selector)?;
         let folder = self
             .db
@@ -381,7 +394,7 @@ impl RelayEngine {
 
         let secret = self.resolve_auth_secret(&account).await?;
         let old_remote = folder.remote_name.clone();
-        let new_remote = clean_new.clone();
+        let new_remote = wire_new.clone();
         let acc_clone = account.clone();
         tokio::task::spawn_blocking(move || {
             imap_client::rename_folder_remote(&acc_clone, &secret, &old_remote, &new_remote)
@@ -392,7 +405,7 @@ impl RelayEngine {
         let new_role = classify_folder_role(&clean_new, &[]);
         let new_display = clean_display_name(&clean_new);
         self.db
-            .rename_folder_local(&folder.id, &clean_new, &new_display, new_role)
+            .rename_folder_local(&folder.id, &wire_new, &new_display, new_role)
     }
 
     pub async fn delete_folder(
@@ -738,8 +751,24 @@ impl RelayEngine {
                         trash_remote: trash_folder.as_ref().map(|f| f.remote_name.clone()),
                     }
                 } else if let Some(ref dest_raw) = op.move_to_folder {
-                    match self.db.find_folder_by_selector(&account.id, dest_raw) {
-                        Ok(Some(existing)) => {
+                    let valid_name = match validate_folder_name(dest_raw) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            matches[op.match_index].error = Some(e.to_string());
+                            error_count += 1;
+                            continue;
+                        }
+                    };
+                    let wire_dest = imap_client::encode_mutf7(&valid_name);
+                    let existing_res = self
+                        .db
+                        .find_folder_by_selector(&account.id, &wire_dest)
+                        .and_then(|opt| match opt {
+                            Some(f) => Ok(Some(f)),
+                            None => self.db.find_folder_by_selector(&account.id, &valid_name),
+                        });
+                    match existing_res {
+                        Ok(Some(existing)) if imap_client::is_valid_mutf7(&existing.remote_name) => {
                             if existing.id == src_folder.id {
                                 imap_client::BatchDisposition::None
                             } else {
@@ -748,22 +777,15 @@ impl RelayEngine {
                                 }
                             }
                         }
-                        Ok(None) => match validate_folder_name(dest_raw) {
-                            Ok(valid_name) => {
-                                let lower = valid_name.to_ascii_lowercase();
-                                if folders_to_create_lower.insert(lower) {
-                                    folders_to_create.push(valid_name.clone());
-                                }
-                                imap_client::BatchDisposition::MoveToFolder {
-                                    dest_remote: valid_name,
-                                }
+                        Ok(_) => {
+                            let lower = wire_dest.to_ascii_lowercase();
+                            if folders_to_create_lower.insert(lower) {
+                                folders_to_create.push(wire_dest.clone());
                             }
-                            Err(e) => {
-                                matches[op.match_index].error = Some(e.to_string());
-                                error_count += 1;
-                                continue;
+                            imap_client::BatchDisposition::MoveToFolder {
+                                dest_remote: wire_dest,
                             }
-                        },
+                        }
                         Err(e) => {
                             matches[op.match_index].error = Some(e.to_string());
                             error_count += 1;
@@ -823,10 +845,16 @@ impl RelayEngine {
             match batch_res {
                 Ok(res) => {
                     for folder_name in &res.created_folders {
+                        let decoded = imap_client::decode_mutf7(folder_name);
+                        if &decoded != folder_name {
+                            let _ = self
+                                .db
+                                .delete_empty_folder_by_remote_name(&account.id, &decoded);
+                        }
                         let _ = self.db.upsert_folder(
                             &account.id,
                             folder_name,
-                            &clean_display_name(folder_name),
+                            &clean_display_name(&decoded),
                             FolderRole::Custom,
                             "/",
                         );
@@ -950,6 +978,10 @@ impl RelayEngine {
             .await
             .map_err(|e| RelayError::Other(e.to_string()))??;
 
+            let valid_names: Vec<String> = remote_folders
+                .iter()
+                .map(|rf| rf.remote_name.clone())
+                .collect();
             let mut local_folders = Vec::with_capacity(remote_folders.len());
             for rf in remote_folders {
                 let folder = self.db.upsert_folder(
@@ -960,6 +992,11 @@ impl RelayEngine {
                     &rf.delimiter,
                 )?;
                 local_folders.push(folder);
+            }
+            if folder_selector.is_none() && !valid_names.is_empty() {
+                let _ = self
+                    .db
+                    .prune_missing_empty_custom_folders(&account.id, &valid_names);
             }
 
             // Pick target folders: specific folder if requested, otherwise core folders to stay fast & light.

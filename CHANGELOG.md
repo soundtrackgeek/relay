@@ -5,6 +5,13 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-19
+
+### Fixed
+- **Quoted `UID COPY` mailbox names**: Worked around an `imap 2.4.1` bug where `UID COPY` omitted quotes around destination mailbox names, fixing `[CLIENTBUG] UID COPY Additional arguments found after last expected argument` errors when moving emails into folders with spaces (such as `News & Entertainment` or `Tech & AI`).
+- **RFC 3501 Modified UTF-7 folder encoding/decoding**: Properly encodes literal `&` as `&-` and non-ASCII characters (such as `ø`, `æ`, `å`) when creating, renaming, and targeting folders/labels, and decodes wire names for display so Yahoo Mail and Gmail no longer create garbled folders like `Tech &,,0-AI`.
+- **Self-healing batched rule execution**: Auto-creates missing destination folders on IMAP `TRYCREATE` / not-found errors, aborts chunk retries cleanly on fatal TLS/socket drops instead of hammering a closed connection, and prunes empty unencoded ghost custom folder rows locally during rule creation and full syncs.
+
 ## [0.1.5] - 2026-12-19
 
 ### Added

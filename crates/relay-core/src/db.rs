@@ -552,6 +552,58 @@ impl Database {
         Ok(changed > 0)
     }
 
+    pub fn delete_empty_folder_by_remote_name(
+        &self,
+        account_id: &str,
+        remote_name: &str,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "DELETE FROM folders
+             WHERE account_id = ?1
+               AND remote_name = ?2
+               AND role = 'custom'
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = folders.id)",
+            params![account_id, remote_name],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn prune_missing_empty_custom_folders(
+        &self,
+        account_id: &str,
+        valid_remote_names: &[String],
+    ) -> Result<usize> {
+        if valid_remote_names.is_empty() {
+            return Ok(0);
+        }
+        let valid: std::collections::HashSet<&str> =
+            valid_remote_names.iter().map(String::as_str).collect();
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, remote_name FROM folders
+             WHERE account_id = ?1
+               AND role = 'custom'
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = folders.id)",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut to_delete = Vec::new();
+        for row in rows {
+            let (id, remote_name) = row?;
+            if !valid.contains(remote_name.as_str()) {
+                to_delete.push(id);
+            }
+        }
+        drop(stmt);
+        let mut deleted = 0usize;
+        for id in to_delete {
+            deleted += conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+        }
+        Ok(deleted)
+    }
+
     pub fn clear_folder_messages(&self, folder_id: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
@@ -1755,5 +1807,68 @@ mod tests {
 
         assert!(db.delete_rule("r-low").unwrap());
         assert!(db.get_rule("r-low").unwrap().is_none());
+    }
+
+    #[test]
+    fn prunes_only_missing_empty_custom_folders() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = sample_account();
+        db.insert_account(&acc).unwrap();
+
+        let inbox = db
+            .upsert_folder(&acc.id, "INBOX", "Inbox", FolderRole::Inbox, "/")
+            .unwrap();
+        let ghost = db
+            .upsert_folder(&acc.id, "Tech & AI", "Tech & AI", FolderRole::Custom, "/")
+            .unwrap();
+        let valid_custom = db
+            .upsert_folder(&acc.id, "Tech &- AI", "Tech & AI", FolderRole::Custom, "/")
+            .unwrap();
+        let non_empty_stale = db
+            .upsert_folder(&acc.id, "StaleWithMsg", "StaleWithMsg", FolderRole::Custom, "/")
+            .unwrap();
+
+        db.upsert_message_with_attachments(&UpsertMessageInput {
+            account_id: acc.id.clone(),
+            folder_id: non_empty_stale.id.clone(),
+            uid: 1,
+            message_id_header: None,
+            thread_id: "t1".to_string(),
+            subject: "Keep me".to_string(),
+            from_name: "Alice".to_string(),
+            from_email: "alice@example.com".to_string(),
+            to_addrs: vec!["me@yahoo.com".to_string()],
+            cc_addrs: vec![],
+            reply_to: None,
+            in_reply_to: None,
+            references_header: None,
+            date_ts: 100,
+            date_iso: "2026-12-19T00:00:00Z".to_string(),
+            snippet: "keep".to_string(),
+            body_text: "keep".to_string(),
+            body_html: None,
+            is_read: false,
+            is_starred: false,
+            is_answered: false,
+            size_bytes: 10,
+            attachments: vec![],
+        })
+        .unwrap();
+
+        let pruned = db
+            .prune_missing_empty_custom_folders(&acc.id, &["Tech &- AI".to_string()])
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(db.get_folder(&ghost.id).unwrap().is_none());
+        assert!(db.get_folder(&inbox.id).unwrap().is_some());
+        assert!(db.get_folder(&valid_custom.id).unwrap().is_some());
+        assert!(db.get_folder(&non_empty_stale.id).unwrap().is_some());
+
+        assert!(!db
+            .delete_empty_folder_by_remote_name(&acc.id, "StaleWithMsg")
+            .unwrap());
+        assert!(db
+            .delete_empty_folder_by_remote_name(&acc.id, "Tech &- AI")
+            .unwrap());
     }
 }

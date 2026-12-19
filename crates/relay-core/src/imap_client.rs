@@ -136,8 +136,9 @@ pub fn fetch_folders(account: &Account, secret: &str) -> Result<Vec<RemoteFolder
             .iter()
             .map(|a| format_name_attr(a))
             .collect();
-        let role = classify_folder_role(&remote_name, &attrs);
-        let display_name = clean_display_name(&remote_name);
+        let decoded_name = decode_mutf7(&remote_name);
+        let role = classify_folder_role(&decoded_name, &attrs);
+        let display_name = clean_display_name(&decoded_name);
         let delimiter = mb.delimiter().unwrap_or("/").to_string();
 
         folders.push(RemoteFolder {
@@ -365,12 +366,12 @@ pub fn archive_message_remote(
             session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
             session.expunge()?;
         } else if let Some(dest) = archive_remote_folder {
-            session.uid_copy(&uid_str, dest)?;
+            uid_copy_quoted(&mut session, &uid_str, dest)?;
             session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
             session.expunge()?;
         }
     } else if let Some(dest) = archive_remote_folder {
-        session.uid_copy(&uid_str, dest)?;
+        uid_copy_quoted(&mut session, &uid_str, dest)?;
         session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
         session.expunge()?;
     }
@@ -389,7 +390,7 @@ pub fn move_message_remote(
     let mut session = connect_session(account, secret)?;
     session.select(source_remote_folder)?;
     let uid_str = uid.to_string();
-    session.uid_copy(&uid_str, dest_remote_folder)?;
+    uid_copy_quoted(&mut session, &uid_str, dest_remote_folder)?;
     session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
     session.expunge()?;
     let _ = session.logout();
@@ -414,7 +415,7 @@ pub fn delete_message_remote(
 
     if !permanent && !already_in_trash {
         if let Some(trash) = trash_remote_folder {
-            session.uid_copy(&uid_str, trash)?;
+            uid_copy_quoted(&mut session, &uid_str, trash)?;
         }
     }
     session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
@@ -510,6 +511,204 @@ pub struct BatchRuleItem {
 pub struct BatchRuleResult {
     pub created_folders: Vec<String>,
     pub item_errors: HashMap<usize, String>,
+}
+
+const MUTF7_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+pub fn quote_imap_mailbox(mailbox: &str) -> String {
+    let mut out = String::with_capacity(mailbox.len() + 2);
+    out.push('"');
+    for ch in mailbox.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn uid_copy_quoted(
+    session: &mut ImapSession,
+    uid_seq: &str,
+    dest_remote_folder: &str,
+) -> imap::error::Result<()> {
+    let quoted = quote_imap_mailbox(dest_remote_folder);
+    session.uid_copy(uid_seq, &quoted)
+}
+
+fn mutf7_encode_base64(bytes: &[u8], out: &mut String) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+
+        out.push(MUTF7_ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(MUTF7_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(MUTF7_ALPHABET[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < bytes.len() {
+            out.push(MUTF7_ALPHABET[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+}
+
+fn mutf7_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b',' => Some(63),
+        _ => None,
+    }
+}
+
+fn mutf7_decode_base64(segment: &str) -> Option<Vec<u8>> {
+    let raw = segment.as_bytes();
+    if raw.is_empty() || raw.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
+    let mut i = 0;
+    while i < raw.len() {
+        let c0 = mutf7_b64_val(raw[i])?;
+        let c1 = mutf7_b64_val(raw[i + 1])?;
+        out.push((c0 << 2) | (c1 >> 4));
+        if i + 2 < raw.len() {
+            let c2 = mutf7_b64_val(raw[i + 2])?;
+            out.push(((c1 & 0x0F) << 4) | (c2 >> 2));
+            if i + 3 < raw.len() {
+                let c3 = mutf7_b64_val(raw[i + 3])?;
+                out.push(((c2 & 0x03) << 6) | c3);
+            }
+        }
+        i += 4;
+    }
+    if out.len() % 2 != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn encode_mutf7(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_utf16be: Vec<u8> = Vec::new();
+    let mut buf = [0u16; 2];
+
+    for ch in input.chars() {
+        if (' '..='~').contains(&ch) {
+            if !pending_utf16be.is_empty() {
+                out.push('&');
+                mutf7_encode_base64(&pending_utf16be, &mut out);
+                out.push('-');
+                pending_utf16be.clear();
+            }
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            for unit in ch.encode_utf16(&mut buf) {
+                pending_utf16be.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+    }
+
+    if !pending_utf16be.is_empty() {
+        out.push('&');
+        mutf7_encode_base64(&pending_utf16be, &mut out);
+        out.push('-');
+    }
+
+    out
+}
+
+pub fn decode_mutf7(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(tail) = after_amp.strip_prefix('-') {
+            out.push('&');
+            rest = tail;
+            continue;
+        }
+        if let Some(dash_idx) = after_amp.find('-') {
+            let segment = &after_amp[..dash_idx];
+            if let Some(bytes) = mutf7_decode_base64(segment) {
+                let units = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+                for decoded in char::decode_utf16(units) {
+                    out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+                rest = &after_amp[dash_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+
+    out.push_str(rest);
+    out
+}
+
+pub fn is_valid_mutf7(input: &str) -> bool {
+    if !input.chars().all(|ch| (' '..='~').contains(&ch)) {
+        return false;
+    }
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(tail) = after_amp.strip_prefix('-') {
+            rest = tail;
+            continue;
+        }
+        let Some(dash_idx) = after_amp.find('-') else {
+            return false;
+        };
+        let segment = &after_amp[..dash_idx];
+        if mutf7_decode_base64(segment).is_none() {
+            return false;
+        }
+        rest = &after_amp[dash_idx + 1..];
+    }
+    true
+}
+
+fn is_missing_mailbox_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("trycreate")
+        || lower.contains("does not exist")
+        || lower.contains("doesn't exist")
+        || lower.contains("no such mailbox")
+        || lower.contains("mailbox not found")
+}
+
+fn is_fatal_transport_error(err: &imap::error::Error) -> bool {
+    if matches!(
+        err,
+        imap::error::Error::Io(_) | imap::error::Error::ConnectionLost
+    ) {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("could not be decrypted")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("unexpected eof")
 }
 
 fn format_uid_sequence(uids: &[u32]) -> String {
@@ -683,17 +882,51 @@ pub fn apply_rule_batch_remote(
             for chunk in targets.chunks(IMAP_BATCH_CHUNK_SIZE) {
                 let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
                 let seq = format_uid_sequence(&uids);
-                if session.uid_copy(&seq, &dest_remote).is_ok() {
-                    delete_targets.extend_from_slice(chunk);
-                } else {
-                    for &(item_index, uid) in chunk {
-                        match session.uid_copy(uid.to_string(), &dest_remote) {
-                            Ok(()) => delete_targets.push((item_index, uid)),
-                            Err(e) => {
-                                result.item_errors.insert(
-                                    item_index,
-                                    format!("Failed to copy UID {uid} to '{dest_remote}': {e}"),
-                                );
+                let mut copy_res = uid_copy_quoted(&mut session, &seq, &dest_remote);
+
+                if let Err(ref e) = copy_res {
+                    if is_missing_mailbox_error(&e.to_string())
+                        && session.create(&dest_remote).is_ok()
+                    {
+                        let _ = session.subscribe(&dest_remote);
+                        if !result.created_folders.iter().any(|f| f == &dest_remote) {
+                            result.created_folders.push(dest_remote.clone());
+                        }
+                        copy_res = uid_copy_quoted(&mut session, &seq, &dest_remote);
+                    }
+                }
+
+                match copy_res {
+                    Ok(()) => delete_targets.extend_from_slice(chunk),
+                    Err(e) if is_fatal_transport_error(&e) => {
+                        let msg = format!("Failed to copy to '{dest_remote}': {e}");
+                        for &(item_index, _) in chunk {
+                            result
+                                .item_errors
+                                .entry(item_index)
+                                .or_insert_with(|| msg.clone());
+                        }
+                    }
+                    Err(_) => {
+                        let mut fatal_msg: Option<String> = None;
+                        for &(item_index, uid) in chunk {
+                            if let Some(ref msg) = fatal_msg {
+                                result
+                                    .item_errors
+                                    .entry(item_index)
+                                    .or_insert_with(|| msg.clone());
+                                continue;
+                            }
+                            match uid_copy_quoted(&mut session, &uid.to_string(), &dest_remote) {
+                                Ok(()) => delete_targets.push((item_index, uid)),
+                                Err(e) => {
+                                    let msg =
+                                        format!("Failed to copy UID {uid} to '{dest_remote}': {e}");
+                                    if is_fatal_transport_error(&e) {
+                                        fatal_msg = Some(msg.clone());
+                                    }
+                                    result.item_errors.insert(item_index, msg);
+                                }
                             }
                         }
                     }
@@ -756,7 +989,10 @@ fn format_name_attr(attr: &NameAttribute<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_uid_sequence, IMAP_BATCH_CHUNK_SIZE};
+    use super::{
+        decode_mutf7, encode_mutf7, format_uid_sequence, is_valid_mutf7, quote_imap_mailbox,
+        IMAP_BATCH_CHUNK_SIZE,
+    };
 
     #[test]
     fn formats_uid_sequence_comma_separated() {
@@ -775,5 +1011,53 @@ mod tests {
         assert_eq!(chunks[2].len(), 6);
         assert_eq!(chunks[2][0], 101);
         assert_eq!(chunks[2][5], 106);
+    }
+
+    #[test]
+    fn quotes_imap_mailbox_names() {
+        assert_eq!(quote_imap_mailbox("INBOX"), "\"INBOX\"");
+        assert_eq!(
+            quote_imap_mailbox("News &- Entertainment"),
+            "\"News &- Entertainment\""
+        );
+        assert_eq!(
+            quote_imap_mailbox("[Gmail]/All Mail"),
+            "\"[Gmail]/All Mail\""
+        );
+        assert_eq!(
+            quote_imap_mailbox("Foo \"Bar\" \\Baz"),
+            "\"Foo \\\"Bar\\\" \\\\Baz\""
+        );
+    }
+
+    #[test]
+    fn encodes_and_decodes_mutf7_roundtrip() {
+        let cases = [
+            ("INBOX", "INBOX"),
+            ("News & Entertainment", "News &- Entertainment"),
+            ("Tech & AI", "Tech &- AI"),
+            ("&", "&-"),
+            ("Spar Kjøp", "Spar Kj&APg-p"),
+            ("Økonomi", "&ANg-konomi"),
+            ("Games 🎮", "Games &2Dzfrg-"),
+        ];
+        for (plain, expected_wire) in cases {
+            let wire = encode_mutf7(plain);
+            assert_eq!(wire, expected_wire, "encode failed for {plain}");
+            assert_eq!(decode_mutf7(&wire), plain, "decode failed for {wire}");
+        }
+        // Yahoo's previously corrupted mUTF-7 folder decodes to replacement char.
+        assert_eq!(decode_mutf7("Tech &,,0-AI"), "Tech \u{FFFD}AI");
+    }
+
+    #[test]
+    fn validates_mutf7_strings() {
+        assert!(is_valid_mutf7("INBOX"));
+        assert!(is_valid_mutf7("Tech &- AI"));
+        assert!(is_valid_mutf7("Tech &,,0-AI"));
+        assert!(is_valid_mutf7("&ANg-konomi"));
+        assert!(!is_valid_mutf7("Tech & AI"));
+        assert!(!is_valid_mutf7("News & Entertainment"));
+        assert!(!is_valid_mutf7("Økonomi"));
     }
 }
