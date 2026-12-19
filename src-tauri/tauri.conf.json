@@ -43,6 +43,7 @@
   },
   "plugins": {
     "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM3OEYwMDMzQjAxODNBRDgKUldUWU9oaXdNd0NQTjVSR3QrRE5FREpuRXA1OTJYYXFWMWQ3SXBYWEcrMk5Ua1N5QUFMUkRGZUMK",
       "endpoints": [
         "https://github.com/soundtrackgeek/relay/releases/latest/download/latest.json"
       ]

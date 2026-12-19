@@ -49,14 +49,14 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          $args = "--config src-tauri/tauri.release.conf.json"
+          $tauriArgs = "--config src-tauri/tauri.release.conf.json"
           if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
-            $args += " --config src-tauri/tauri.updater.conf.json"
+            $tauriArgs += " --config src-tauri/tauri.updater.conf.json"
             Write-Host "Updater signing key detected: generating .sig and latest.json artifacts."
           } else {
             Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret configured: building unsigned NSIS .exe installer."
           }
-          "TAURI_ARGS=$args" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAURI_ARGS=$tauriArgs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           $tag = "${{ inputs.tag_name }}"
           if ([string]::IsNullOrWhiteSpace($tag)) {
@@ -79,6 +79,7 @@ jobs:
             See CHANGELOG.md for details.
           releaseDraft: ${{ inputs.draft || false }}
           prerelease: false
+          includeUpdaterJson: true
           args: ${{ env.TAURI_ARGS }}
 
       - name: Upload standalone relay-cli-windows-x64.exe
