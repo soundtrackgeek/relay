@@ -12,6 +12,7 @@
    - Add new version number following semantic versioning (MAJOR.MINOR.PATCH)
    - Add entry under appropriate category (Added, Changed, Fixed, Removed)
    - Include date in format YYYY-MM-DD
+   - Keep the semantic version in sync in `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json` so pushing to `master` automatically builds and publishes a new Windows `.exe` GitHub Release
 
 3. **Commit and push changes**:
    - Use `git add` to stage all modified files (README.md, CHANGELOG.md, and code files)

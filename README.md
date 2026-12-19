@@ -61,7 +61,7 @@ By default (before signing keys are configured), Relay checks the GitHub Release
    - Add **Secret** `TAURI_SIGNING_PRIVATE_KEY`: full contents of `~/.tauri/relay.key`.
    - Add **Secret** `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: password you set (if any).
    - Add **Variable** `TAURI_SIGNING_PUBLIC_KEY`: contents of `~/.tauri/relay.key.pub`.
-3. Push a version tag (`git tag v0.1.0 && git push origin v0.1.0`) — `.github/workflows/release.yml` automatically detects the signing key, adds `src-tauri/tauri.updater.conf.json`, signs the `.exe`, and publishes `latest.json`.
+3. Bump the version in `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json`, then push to `master` — `.github/workflows/release.yml` automatically detects the unreleased version, adds `src-tauri/tauri.updater.conf.json`, signs the `.exe`, and publishes the GitHub Release with `latest.json` (manual `workflow_dispatch` is also supported).
 
 ## CLI Usage (`relay-cli`)
 

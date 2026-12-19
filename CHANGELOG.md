@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Deduplicated workspace Rust dependencies (`reqwest 0.13`, `dirs 7`, `base64 0.23`, `sha2 0.11`) and trimmed `tokio` features to reduce compile time and binary size.
-- Shared release Rust build cache on `master` (`shared-key: "relay-release"`) so tagged `v*` releases inherit a warm cache instead of cold-recompiling every release, plus cached Tauri Windows NSIS tools and upgraded GitHub Actions to Node 24+ versions (`checkout@v7`, `setup-node@v7`, `cache@v6`).
+- Shared release Rust build cache on `master` (`shared-key: "relay-release"`) so releases inherit a warm cache instead of cold-recompiling every time, plus cached Tauri Windows NSIS tools and upgraded GitHub Actions to Node 24+ versions (`checkout@v7`, `setup-node@v7`, `cache@v6`).
+- `release.yml` now auto-releases on pushes to `master` whenever the version in `package.json` has not yet been published (via a fast `check-version` job).
 
 ## [0.1.0] - 2026-12-19
 

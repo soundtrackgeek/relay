@@ -2,12 +2,11 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [master, main]
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag override (e.g. v0.1.1). Defaults to v<version> from Cargo/package.json.'
+        description: 'Release tag override (e.g. v0.1.1). Defaults to v<version> from package.json.'
         required: false
         type: string
       draft:
@@ -15,13 +14,57 @@ on:
         required: false
         default: false
         type: boolean
-
-permissions:
-  contents: write
+      force:
+        description: 'Rebuild and overwrite release even if the tag already exists'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check whether release tag already exists
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_OVERRIDE: ${{ inputs.tag_name }}
+          FORCE_RELEASE: ${{ inputs.force }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ -n "$TAG_OVERRIDE" ]; then
+            TAG="$TAG_OVERRIDE"
+          else
+            TAG="v${VERSION}"
+          fi
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE_RELEASE" = "true" ]; then
+            echo "Force flag enabled: will release $TAG."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping build."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG does not exist yet; proceeding with release."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   release-windows:
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -67,12 +110,6 @@ jobs:
           }
           "TAURI_ARGS=$tauriArgs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          $tag = "${{ inputs.tag_name }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = "v__VERSION__"
-          }
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
       - name: Build Tauri Windows installer & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -81,8 +118,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY || secrets.TAURI_SIGNING_PUBLIC_KEY }}
         with:
-          tagName: ${{ env.RELEASE_TAG }}
-          releaseName: Relay v__VERSION__
+          tagName: ${{ needs.check-version.outputs.release_tag }}
+          releaseName: Relay ${{ needs.check-version.outputs.release_tag }}
           releaseBody: |
             Windows installer (`Relay_x64-setup.exe`) and standalone CLI/MCP binary (`relay-cli-windows-x64.exe`).
             See CHANGELOG.md for details.
@@ -95,15 +132,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check-version.outputs.release_tag }}
         run: |
-          $pkg = Get-Content package.json | ConvertFrom-Json
-          $tag = "${{ inputs.tag_name }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
-            } else {
-              $tag = "v$($pkg.version)"
-            }
-          }
           Copy-Item target/release/relay-cli.exe relay-cli-windows-x64.exe -Force
-          gh release upload $tag relay-cli-windows-x64.exe --clobber
+          gh release upload $env:RELEASE_TAG relay-cli-windows-x64.exe --clobber
