@@ -5,6 +5,12 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-19
+
+### Changed
+- Defaulted Relay's `agy` CLI integration (`Ask agy`, `Summarize`, `Draft Reply`, and `relay-cli ask`) to **Gemini Helium** (`--model gemini-helium`).
+- Added Gemini Helium thinking-level quick-pick chips (`gemini-helium`, `-low`, `-medium`, `-high`, `-xhigh`, or `agy CLI default`) in **Settings → AI & MCP** and displayed the active model in the **Ask agy** drawer.
+
 ## [0.1.1] - 2026-12-19
 
 ### Changed

@@ -369,6 +369,8 @@ pub struct AgyStatus {
     pub mcp_config_snippet: String,
 }
 
+pub const DEFAULT_AGY_MODEL: &str = "gemini-helium";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_true")]
@@ -385,7 +387,7 @@ pub struct AppSettings {
     pub mcp_allow_send: bool,
     #[serde(default)]
     pub mcp_allow_delete: bool,
-    #[serde(default)]
+    #[serde(default = "default_agy_model")]
     pub agy_default_model: Option<String>,
     #[serde(default)]
     pub agy_path: Option<String>,
@@ -411,6 +413,10 @@ fn default_theme() -> String {
     "system".to_string()
 }
 
+fn default_agy_model() -> Option<String> {
+    Some(DEFAULT_AGY_MODEL.to_string())
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -421,7 +427,7 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             mcp_allow_send: false,
             mcp_allow_delete: false,
-            agy_default_model: None,
+            agy_default_model: default_agy_model(),
             agy_path: None,
         }
     }

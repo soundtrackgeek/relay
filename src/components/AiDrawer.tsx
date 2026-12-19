@@ -3,6 +3,7 @@ import { Send, Sparkles, X } from "lucide-react";
 import { api } from "../api/tauri";
 
 interface AiDrawerProps {
+  defaultModel: string | null;
   onClose: () => void;
 }
 
@@ -12,7 +13,7 @@ const QUICK_PROMPTS = [
   "Find unread emails that look like they need a reply from me and suggest brief replies.",
 ];
 
-export function AiDrawer({ onClose }: AiDrawerProps) {
+export function AiDrawer({ defaultModel, onClose }: AiDrawerProps) {
   const [prompt, setPrompt] = useState("");
   const [response, setResponse] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +40,14 @@ export function AiDrawer({ onClose }: AiDrawerProps) {
       <div className="drawer-header">
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
           <Sparkles size={15} style={{ color: "var(--accent)" }} />
-          Ask agy (Gemini Ultra)
+          Ask agy
+          <span
+            className="provider-pill"
+            style={{ fontSize: 11, fontWeight: 500 }}
+            title="Active agy model (change in Settings → AI & MCP)"
+          >
+            {defaultModel || "agy default"}
+          </span>
         </div>
         <button className="icon-btn" onClick={onClose} aria-label="Close">
           <X size={16} />
@@ -48,8 +56,15 @@ export function AiDrawer({ onClose }: AiDrawerProps) {
 
       <div className="drawer-body">
         <div className="callout">
-          Runs <code>agy -p</code> using your Antigravity subscription and Relay&apos;s local
-          MCP server. Make sure Relay MCP is registered in Settings &rarr; AI &amp; MCP.
+          Runs <code>agy -p</code>
+          {defaultModel ? (
+            <>
+              {" "}
+              with <code>--model {defaultModel}</code>
+            </>
+          ) : null}{" "}
+          using your Antigravity subscription and Relay&apos;s local MCP server. Make sure Relay
+          MCP is registered in Settings &rarr; AI &amp; MCP.
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

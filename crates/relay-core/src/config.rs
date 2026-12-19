@@ -89,6 +89,7 @@ mod tests {
         assert_eq!(defaults.initial_sync_limit, 100);
         assert!(!defaults.mcp_allow_send);
         assert!(!defaults.mcp_allow_delete);
+        assert_eq!(defaults.agy_default_model.as_deref(), Some("gemini-helium"));
 
         let updated = AppSettings {
             update_check_on_startup: false,

@@ -140,6 +140,12 @@ relay-cli ask "Which unread emails need a reply?"
 
 You can also click **Ask agy**, **Summarize**, or **Draft Reply** directly inside the Relay desktop app.
 
+Relay's built-in **Ask agy**, **Summarize**, **Draft Reply**, and `relay-cli ask` default to **`gemini-helium`** (`--model gemini-helium`). You can switch Helium thinking levels (`gemini-helium-low`, `-medium`, `-high`, `-xhigh`), enter another model ID, or fall back to your `agy` CLI default in **Settings → AI & MCP** or via:
+
+```bash
+relay-cli config set agy_default_model gemini-helium
+```
+
 ## Keyboard Shortcuts
 
 - `/` — Focus search

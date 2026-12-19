@@ -44,6 +44,15 @@ const INTERVAL_PRESETS = [
   { label: "Off", value: 0 },
 ];
 
+const AGY_MODEL_PRESETS: { label: string; value: string | null }[] = [
+  { label: "Helium (default)", value: "gemini-helium" },
+  { label: "Helium Low", value: "gemini-helium-low" },
+  { label: "Helium Medium", value: "gemini-helium-medium" },
+  { label: "Helium High", value: "gemini-helium-high" },
+  { label: "Helium Extra", value: "gemini-helium-xhigh" },
+  { label: "agy CLI default", value: null },
+];
+
 export function SettingsModal({
   initialTab,
   settings,
@@ -522,10 +531,26 @@ export function SettingsModal({
               )}
 
               <div className="field">
-                <label>Default agy model (optional)</label>
+                <label>Default agy model</label>
+                <div className="filter-chips" style={{ flexWrap: "wrap", marginBottom: 4 }}>
+                  {AGY_MODEL_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      className={`chip ${(draft.agy_default_model ?? null) === p.value ? "active" : ""}`}
+                      onClick={() =>
+                        handlePersist({
+                          ...draft,
+                          agy_default_model: p.value,
+                        })
+                      }
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   className="input"
-                  placeholder="Leave blank to use your default agy / Gemini Ultra model"
+                  placeholder="e.g. gemini-helium (leave blank for agy CLI default)"
                   value={draft.agy_default_model ?? ""}
                   onChange={(e) =>
                     setDraft({

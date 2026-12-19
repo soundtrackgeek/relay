@@ -30,7 +30,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   mcp_allow_send: false,
   mcp_allow_delete: false,
-  agy_default_model: null,
+  agy_default_model: "gemini-helium",
   agy_path: null,
 };
 
@@ -641,7 +641,12 @@ export function App() {
         />
       )}
 
-      {showAiDrawer && <AiDrawer onClose={() => setShowAiDrawer(false)} />}
+      {showAiDrawer && (
+        <AiDrawer
+          defaultModel={settings.agy_default_model}
+          onClose={() => setShowAiDrawer(false)}
+        />
+      )}
 
       <div className="toast-container">
         {toasts.map((t) => (
