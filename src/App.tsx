@@ -340,15 +340,23 @@ export function App() {
 
   const handleDelete = useCallback(
     async (msg: MessageSummary | MessageDetail) => {
+      // Deleting from Trash is permanent, so the backend requires it to be explicit.
+      const permanent = msg.folder_role === "trash";
+      if (
+        permanent &&
+        !window.confirm("Permanently delete this message? This cannot be undone.")
+      ) {
+        return;
+      }
       try {
-        await api.deleteMessage(msg.id, false);
+        await api.deleteMessage(msg.id, permanent);
         setMessages((prev) => prev.filter((m) => m.id !== msg.id));
         if (selectedMessage?.id === msg.id) {
           setSelectedMessage(null);
           setThread([]);
         }
         refreshMetadata();
-        pushToast("Moved to Trash");
+        pushToast(permanent ? "Permanently deleted" : "Moved to Trash");
       } catch (e) {
         pushToast(`Delete failed: ${e}`);
       }
@@ -556,6 +564,7 @@ export function App() {
               draftId: draft.id,
               to: draft.to_addrs.join(", "),
               cc: draft.cc_addrs.join(", "),
+              bcc: draft.bcc_addrs.join(", "),
               subject: draft.subject,
               body: draft.body_text,
               inReplyTo: draft.in_reply_to,

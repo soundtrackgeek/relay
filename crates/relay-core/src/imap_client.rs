@@ -8,6 +8,7 @@ use imap::types::{Flag, NameAttribute};
 use imap::{Authenticator, Session};
 use native_tls::{TlsConnector, TlsStream};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -191,8 +192,8 @@ pub fn sync_multiple_folders_blocking(
     Ok((synced_folders, total_new, total_flags, new_ids))
 }
 
-fn sync_folder_with_session(
-    session: &mut ImapSession,
+fn sync_folder_with_session<T: Read + Write>(
+    session: &mut Session<T>,
     account: &Account,
     folder: &Folder,
     db: &Database,
@@ -215,22 +216,36 @@ fn sync_folder_with_session(
     }
 
     let mut delta = FolderSyncDelta::default();
-    let mut all_server_uids: Option<Vec<u32>> = None;
+    // UIDs the server still has, covering at least every UID cached locally.
+    let mut server_uids: Option<Vec<u32>> = None;
     let uids_to_fetch: Vec<u32> = if last_uid == 0 {
         let all = session.uid_search("ALL")?;
         let mut sorted: Vec<u32> = all.into_iter().collect();
         sorted.sort_unstable();
-        all_server_uids = Some(sorted.clone());
+        server_uids = Some(sorted.clone());
         if sorted.len() > initial_limit {
             sorted.split_off(sorted.len() - initial_limit)
         } else {
             sorted
         }
     } else {
-        let search_query = format!("UID {}:*", last_uid.saturating_add(1));
-        let found = session.uid_search(&search_query)?;
-        let mut sorted: Vec<u32> = found.into_iter().filter(|&u| u > last_uid).collect();
+        // Search from the oldest cached UID so one query finds both new mail and mail that was
+        // deleted or moved by another client.
+        let next_uid = last_uid.saturating_add(1);
+        let start = db
+            .min_uid_in_folder(&folder.id)?
+            .map_or(next_uid, |min| min.min(next_uid));
+        let mut sorted: Vec<u32> = session
+            .uid_search(format!("UID {start}:*"))?
+            .into_iter()
+            .collect();
         sorted.sort_unstable();
+        // `n:*` always matches the last message of a non-empty mailbox, so an empty answer there is
+        // bogus and must not wipe the local cache.
+        if !sorted.is_empty() || mailbox.exists == 0 {
+            server_uids = Some(sorted.clone());
+        }
+        sorted.retain(|&u| u > last_uid);
         sorted
     };
 
@@ -264,6 +279,10 @@ fn sync_folder_with_session(
                 (parsed.date_ts, parsed.date_iso)
             };
 
+            if let Some(ref header) = parsed.message_id_header {
+                db.adopt_pending_uid(&folder.id, header, uid)?;
+            }
+
             let size_bytes = fetch.size.unwrap_or(raw_body.len() as u32) as u64;
             let msg_id = db.upsert_message_with_attachments(&UpsertMessageInput {
                 account_id: account.id.clone(),
@@ -295,7 +314,8 @@ fn sync_folder_with_session(
         }
     }
 
-    if let Some(ref server_uids) = all_server_uids {
+    // Also drops moved-message placeholders that the fetch above did not match.
+    if let Some(ref server_uids) = server_uids {
         db.retain_folder_uids(&folder.id, server_uids)?;
     }
 
@@ -322,6 +342,39 @@ fn sync_folder_with_session(
     db.update_folder_sync_cursor(&folder.id, remote_uid_validity, highest_uid)?;
     db.recompute_folder_unread_count(&folder.id)?;
     Ok(delta)
+}
+
+/// Look up a message's UID by its Message-ID header. Returns `None` unless exactly one message matches.
+pub fn find_uid_by_message_id_remote(
+    account: &Account,
+    secret: &str,
+    remote_folder: &str,
+    message_id_header: &str,
+) -> Result<Option<u32>> {
+    let mut session = connect_session(account, secret)?;
+    session.select(remote_folder)?;
+    let uid = find_uid_by_message_id(&mut session, message_id_header)?;
+    let _ = session.logout();
+    Ok(uid)
+}
+
+fn find_uid_by_message_id<T: Read + Write>(
+    session: &mut Session<T>,
+    message_id_header: &str,
+) -> Result<Option<u32>> {
+    // The value goes into a quoted IMAP string; refuse anything that would need escaping.
+    let is_safe = !message_id_header.is_empty()
+        && message_id_header
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\');
+    if !is_safe {
+        return Ok(None);
+    }
+    let found = session.uid_search(format!("HEADER Message-ID \"{message_id_header}\""))?;
+    if found.len() != 1 {
+        return Ok(None);
+    }
+    Ok(found.into_iter().next())
 }
 
 pub fn set_message_flags_remote(
@@ -355,6 +408,31 @@ pub fn set_message_flags_remote(
     Ok(())
 }
 
+/// Removing a message from INBOX in Gmail IMAP archives it (Gmail keeps it in All Mail).
+pub fn archives_by_leaving_inbox(account: &Account, source_remote_folder: &str) -> bool {
+    account.provider == ProviderKind::Gmail && source_remote_folder.eq_ignore_ascii_case("INBOX")
+}
+
+pub fn no_archive_folder_error() -> RelayError {
+    RelayError::InvalidInput(
+        "This account has no Archive folder, so the message was left where it is. Create a folder named 'Archive' and try again."
+            .to_string(),
+    )
+}
+
+pub fn no_trash_folder_error() -> RelayError {
+    RelayError::InvalidInput(
+        "No Trash folder is known for this account, so the message was not deleted. Sync the account and try again, or delete it permanently."
+            .to_string(),
+    )
+}
+
+pub fn already_in_trash_error() -> RelayError {
+    RelayError::InvalidInput(
+        "This message is already in Trash. Removing it requires a permanent delete.".to_string(),
+    )
+}
+
 pub fn archive_message_remote(
     account: &Account,
     secret: &str,
@@ -362,25 +440,22 @@ pub fn archive_message_remote(
     archive_remote_folder: Option<&str>,
     uid: u32,
 ) -> Result<()> {
+    let gmail_inbox = archives_by_leaving_inbox(account, source_remote_folder);
+    if !gmail_inbox && archive_remote_folder.is_none() {
+        return Err(no_archive_folder_error());
+    }
+
     let mut session = connect_session(account, secret)?;
     session.select(source_remote_folder)?;
     let uid_str = uid.to_string();
 
-    if account.provider == ProviderKind::Gmail {
-        // Removing from INBOX in Gmail IMAP archives it (keeps it in All Mail).
-        if source_remote_folder.eq_ignore_ascii_case("INBOX") {
-            session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
-            session.expunge()?;
-        } else if let Some(dest) = archive_remote_folder {
+    if !gmail_inbox {
+        if let Some(dest) = archive_remote_folder {
             uid_copy_quoted(&mut session, &uid_str, dest)?;
-            session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
-            session.expunge()?;
         }
-    } else if let Some(dest) = archive_remote_folder {
-        uid_copy_quoted(&mut session, &uid_str, dest)?;
-        session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
-        session.expunge()?;
     }
+    session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
+    session.expunge()?;
 
     let _ = session.logout();
     Ok(())
@@ -411,18 +486,23 @@ pub fn delete_message_remote(
     uid: u32,
     permanent: bool,
 ) -> Result<()> {
+    // Never let a "move to Trash" turn into a permanent delete.
+    let copy_to = if permanent {
+        None
+    } else {
+        let trash = trash_remote_folder.ok_or_else(no_trash_folder_error)?;
+        if trash.eq_ignore_ascii_case(source_remote_folder) {
+            return Err(already_in_trash_error());
+        }
+        Some(trash)
+    };
+
     let mut session = connect_session(account, secret)?;
     session.select(source_remote_folder)?;
     let uid_str = uid.to_string();
 
-    let already_in_trash = trash_remote_folder
-        .map(|t| t.eq_ignore_ascii_case(source_remote_folder))
-        .unwrap_or(false);
-
-    if !permanent && !already_in_trash {
-        if let Some(trash) = trash_remote_folder {
-            uid_copy_quoted(&mut session, &uid_str, trash)?;
-        }
+    if let Some(trash) = copy_to {
+        uid_copy_quoted(&mut session, &uid_str, trash)?;
     }
     session.uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")?;
     session.expunge()?;
@@ -864,13 +944,13 @@ pub fn apply_rule_batch_remote(
                             .or_default()
                             .push((item.item_index, item.uid));
                     } else {
-                        delete_targets.push((item.item_index, item.uid));
+                        result
+                            .item_errors
+                            .insert(item.item_index, no_trash_folder_error().to_string());
                     }
                 }
                 BatchDisposition::Archive { archive_remote } => {
-                    if account.provider == ProviderKind::Gmail
-                        && src_folder.eq_ignore_ascii_case("INBOX")
-                    {
+                    if archives_by_leaving_inbox(account, &src_folder) {
                         delete_targets.push((item.item_index, item.uid));
                     } else if let Some(ref dest) = archive_remote {
                         if !dest.eq_ignore_ascii_case(&src_folder) {
@@ -879,6 +959,10 @@ pub fn apply_rule_batch_remote(
                                 .or_default()
                                 .push((item.item_index, item.uid));
                         }
+                    } else {
+                        result
+                            .item_errors
+                            .insert(item.item_index, no_archive_folder_error().to_string());
                     }
                 }
             }
@@ -1065,5 +1149,211 @@ mod tests {
         assert!(!is_valid_mutf7("Tech & AI"));
         assert!(!is_valid_mutf7("News & Entertainment"));
         assert!(!is_valid_mutf7("Økonomi"));
+    }
+
+    use super::{find_uid_by_message_id, sync_folder_with_session};
+    use crate::db::{Database, UpsertMessageInput};
+    use crate::models::{Account, AuthMethod, Folder, FolderRole, ProviderKind};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// Minimal plaintext IMAP server holding one mailbox of UID -> Message-ID.
+    fn fake_session(
+        mailbox: &[(u32, &str)],
+        search_returns_nothing: bool,
+    ) -> imap::Session<TcpStream> {
+        let mailbox: BTreeMap<u32, String> =
+            mailbox.iter().map(|(u, m)| (*u, m.to_string())).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut out, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(out.try_clone().unwrap()).lines();
+            while let Some(Ok(line)) = lines.next() {
+                let (tag, cmd) = line.split_once(' ').unwrap();
+                let mut reply = String::new();
+                if cmd.starts_with("SELECT") {
+                    reply = format!("* {} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n", mailbox.len());
+                } else if let Some(query) = cmd.strip_prefix("UID SEARCH ") {
+                    let hits: Vec<String> = mailbox
+                        .iter()
+                        .filter(|(uid, mid)| {
+                            if let Some(range) = query.strip_prefix("UID ") {
+                                let start: u32 = range.trim_end_matches(":*").parse().unwrap();
+                                **uid >= start || Some(*uid) == mailbox.keys().last()
+                            } else if let Some(h) = query.strip_prefix("HEADER Message-ID ") {
+                                mid.contains(h.trim_matches('"'))
+                            } else {
+                                true
+                            }
+                        })
+                        .filter(|_| !search_returns_nothing)
+                        .map(|(uid, _)| format!(" {uid}"))
+                        .collect();
+                    reply = format!("* SEARCH{}\r\n", hits.concat());
+                } else if let Some(rest) = cmd.strip_prefix("UID FETCH ") {
+                    let (seq, items) = rest.split_once(' ').unwrap();
+                    for uid in seq.split(',').map(|u| u.parse::<u32>().unwrap()) {
+                        let Some(mid) = mailbox.get(&uid) else {
+                            continue;
+                        };
+                        if items.contains("BODY.PEEK[]") {
+                            let raw = format!("Message-ID: {mid}\r\nSubject: s{uid}\r\n\r\nhi\r\n");
+                            reply += &format!(
+                                "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n",
+                                raw.len()
+                            );
+                        } else {
+                            reply += &format!("* 1 FETCH (UID {uid} FLAGS ())\r\n");
+                        }
+                    }
+                }
+                write!(out, "{reply}{tag} OK done\r\n").unwrap();
+            }
+        });
+        let client = imap::Client::new(TcpStream::connect(addr).unwrap());
+        client.login("u", "p").map_err(|(e, _)| e).unwrap()
+    }
+
+    fn setup(cursor: u32) -> (Database, Account, Folder, Folder) {
+        let db = Database::open_in_memory().unwrap();
+        let acc = Account {
+            id: "acc-1".to_string(),
+            email: "me@example.com".to_string(),
+            display_name: "Me".to_string(),
+            provider: ProviderKind::Custom,
+            auth_method: AuthMethod::AppPassword,
+            imap_host: "localhost".to_string(),
+            imap_port: 993,
+            smtp_host: "localhost".to_string(),
+            smtp_port: 465,
+            smtp_use_ssl: true,
+            auto_saves_sent: true,
+            oauth_client_id: None,
+            last_synced_at: None,
+            last_sync_error: None,
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+        };
+        db.insert_account(&acc).unwrap();
+        let inbox = db
+            .upsert_folder(&acc.id, "INBOX", "Inbox", FolderRole::Inbox, "/")
+            .unwrap();
+        let trash = db
+            .upsert_folder(&acc.id, "Trash", "Trash", FolderRole::Trash, "/")
+            .unwrap();
+        for f in [&inbox, &trash] {
+            db.update_folder_sync_cursor(&f.id, Some(1), cursor).unwrap();
+        }
+        let inbox = db.get_folder(&inbox.id).unwrap().unwrap();
+        let trash = db.get_folder(&trash.id).unwrap().unwrap();
+        (db, acc, inbox, trash)
+    }
+
+    fn add_message(db: &Database, folder: &Folder, uid: u32, message_id: &str) -> String {
+        db.upsert_message_with_attachments(&UpsertMessageInput {
+            account_id: folder.account_id.clone(),
+            folder_id: folder.id.clone(),
+            uid,
+            message_id_header: Some(message_id.to_string()),
+            thread_id: message_id.to_string(),
+            subject: String::new(),
+            from_name: String::new(),
+            from_email: String::new(),
+            to_addrs: vec![],
+            cc_addrs: vec![],
+            reply_to: None,
+            in_reply_to: None,
+            references_header: None,
+            date_ts: uid as i64,
+            date_iso: String::new(),
+            snippet: String::new(),
+            body_text: String::new(),
+            body_html: None,
+            is_read: false,
+            is_starred: false,
+            is_answered: false,
+            size_bytes: 0,
+            attachments: vec![],
+        })
+        .unwrap()
+    }
+
+    fn uid_of(db: &Database, id: &str) -> Option<u32> {
+        db.get_message_detail(id).unwrap().map(|m| m.summary.uid)
+    }
+
+    #[test]
+    fn incremental_sync_removes_mail_deleted_elsewhere() {
+        let (db, acc, inbox, _) = setup(3);
+        let kept = add_message(&db, &inbox, 2, "<b@x>");
+        let gone = add_message(&db, &inbox, 3, "<c@x>");
+
+        let mut session = fake_session(&[(1, "<a@x>"), (2, "<b@x>"), (4, "<d@x>")], false);
+        let delta = sync_folder_with_session(&mut session, &acc, &inbox, &db, 100).unwrap();
+
+        assert_eq!(delta.new_messages, 1);
+        assert_eq!(uid_of(&db, &kept), Some(2));
+        assert_eq!(uid_of(&db, &gone), None);
+        assert_eq!(db.recent_uids_in_folder(&inbox.id, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sync_clears_cache_only_when_server_mailbox_is_really_empty() {
+        let (db, acc, inbox, _) = setup(3);
+        let id = add_message(&db, &inbox, 3, "<c@x>");
+
+        let mut session = fake_session(&[(3, "<c@x>")], true);
+        sync_folder_with_session(&mut session, &acc, &inbox, &db, 100).unwrap();
+        assert_eq!(uid_of(&db, &id), Some(3));
+
+        let mut session = fake_session(&[], false);
+        sync_folder_with_session(&mut session, &acc, &inbox, &db, 100).unwrap();
+        assert_eq!(uid_of(&db, &id), None);
+    }
+
+    #[test]
+    fn moved_message_has_unknown_uid_until_sync_supplies_it() {
+        let (db, acc, inbox, trash) = setup(5);
+        let other = add_message(&db, &trash, 5, "<other@x>");
+        let moved = add_message(&db, &inbox, 1, "<moved@x>");
+        let moved_too = add_message(&db, &inbox, 2, "<moved2@x>");
+        db.move_message_local(&moved, &trash.id).unwrap();
+        db.move_message_local(&moved_too, &trash.id).unwrap();
+        assert_eq!(uid_of(&db, &moved), Some(0));
+        assert_eq!(uid_of(&db, &moved_too), Some(0));
+
+        // UID 6 is a stranger: the UID the old MAX(uid)+1 guess would have picked.
+        let mailbox = [(5, "<other@x>"), (6, "<new@x>"), (7, "<moved@x>"), (8, "<moved2@x>")];
+        let mut session = fake_session(&mailbox, false);
+        sync_folder_with_session(&mut session, &acc, &trash, &db, 100).unwrap();
+
+        assert_eq!(uid_of(&db, &other), Some(5));
+        assert_eq!(uid_of(&db, &moved), Some(7));
+        assert_eq!(uid_of(&db, &moved_too), Some(8));
+        assert_eq!(db.recent_uids_in_folder(&trash.id, 10).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn message_id_lookup_requires_a_single_safe_match() {
+        let mut s = fake_session(&[(1, "<a@x>"), (2, "<dup@x>"), (3, "<dup@x>")], false);
+        s.select("INBOX").unwrap();
+        assert_eq!(find_uid_by_message_id(&mut s, "<a@x>").unwrap(), Some(1));
+        assert_eq!(find_uid_by_message_id(&mut s, "<dup@x>").unwrap(), None);
+        assert_eq!(find_uid_by_message_id(&mut s, "<none@x>").unwrap(), None);
+        assert_eq!(find_uid_by_message_id(&mut s, "<a\"\r\n@x>").unwrap(), None);
+    }
+
+    #[test]
+    fn soft_delete_and_archive_refuse_without_a_destination() {
+        // These must fail before connecting; nothing listens on this account's host.
+        let (db, acc, _, _) = setup(1);
+        drop(db);
+        for trash in [None, Some("INBOX")] {
+            let err = super::delete_message_remote(&acc, "pw", "INBOX", trash, 1, false);
+            assert!(err.unwrap_err().to_string().contains("Trash"));
+        }
+        let err = super::archive_message_remote(&acc, "pw", "INBOX", None, 1);
+        assert!(err.unwrap_err().to_string().contains("no Archive folder"));
     }
 }

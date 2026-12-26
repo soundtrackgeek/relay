@@ -350,7 +350,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "delete_message",
-                "description": "Move a message to Trash, or permanently delete if permanent=true (permanent deletion requires mcp_allow_delete setting).",
+                "description": "Move a message to Trash, or permanently delete if permanent=true (permanent deletion requires mcp_allow_delete setting). Messages already in Trash are only removed with permanent=true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1450,11 +1450,13 @@ mod tests {
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run_rules","arguments":{"dry_run":true}}}),
             json!({"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"relay://rules"}}),
             json!({"jsonrpc":"2.0","id":14,"method":"unknown/method"}),
+            // This account has no Trash folder: a soft delete must not become a permanent one.
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"delete_message","arguments":{"message_id":msg_id}}}),
         ];
 
         let responses = send_lines(engine.clone(), &reqs).await;
         // notifications/initialized must NOT emit a response
-        assert_eq!(responses.len(), 14);
+        assert_eq!(responses.len(), 15);
         let by_id = |id: i64| -> &Value {
             responses
                 .iter()
@@ -1499,6 +1501,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("disabled for safety"));
+        // delete_message without permanent refuses when it cannot move to Trash
+        assert_eq!(by_id(15)["result"]["isError"], true);
+        assert!(by_id(15)["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No Trash folder"));
         // create_rule succeeds and dry_run run_rules matches the seeded Welcome email
         assert_eq!(by_id(11)["result"]["isError"], false);
         let created_rule: Value =

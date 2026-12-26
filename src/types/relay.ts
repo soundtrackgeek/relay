@@ -337,6 +337,7 @@ export interface ComposeSeed {
   draftId?: string | null;
   to?: string;
   cc?: string;
+  bcc?: string;
   subject?: string;
   body?: string;
   inReplyTo?: string | null;

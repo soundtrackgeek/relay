@@ -752,10 +752,40 @@ impl Database {
         Ok(message_id)
     }
 
+    /// Lowest known server UID cached for a folder.
+    pub fn min_uid_in_folder(&self, folder_id: &str) -> Result<Option<u32>> {
+        let conn = self.lock();
+        let min: Option<i64> = conn.query_row(
+            "SELECT MIN(uid) FROM messages WHERE folder_id = ?1 AND uid > 0",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(min.and_then(|u| u32::try_from(u).ok()))
+    }
+
+    /// Give a locally moved message its real server UID, keeping its local id.
+    /// Does nothing if the UID is already cached or no matching placeholder exists.
+    pub fn adopt_pending_uid(
+        &self,
+        folder_id: &str,
+        message_id_header: &str,
+        uid: u32,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE OR IGNORE messages SET uid = ?3
+             WHERE id = (SELECT id FROM messages
+                         WHERE folder_id = ?1 AND message_id_header = ?2 AND uid < 0
+                         ORDER BY uid DESC LIMIT 1)",
+            params![folder_id, message_id_header, uid as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn recent_uids_in_folder(&self, folder_id: &str, limit: usize) -> Result<Vec<u32>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT uid FROM messages WHERE folder_id = ?1 ORDER BY date_ts DESC LIMIT ?2",
+            "SELECT uid FROM messages WHERE folder_id = ?1 AND uid > 0 ORDER BY date_ts DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![folder_id, limit as i64], |r| r.get::<_, i64>(0))?;
         let mut uids = Vec::new();
@@ -1129,11 +1159,15 @@ impl Database {
                     |r| r.get(0),
                 )
                 .optional()?;
+            if fid.as_deref() == Some(dest_folder_id) {
+                return Ok(());
+            }
             if fid.is_some() {
-                // Allocate a temporary negative/high UID? Better: remove locally so next sync gets authoritative UID,
-                // or assign MAX(uid)+1 in destination folder. Using MAX(uid)+1 preserves instant UI move!
+                // The server assigns the destination UID, so never guess one: a guess can belong to a
+                // different email. A negative placeholder keeps the instant UI move and reads back as
+                // UID 0 ("unknown") until a sync or Message-ID lookup supplies the real one.
                 let next_uid: i64 = conn.query_row(
-                    "SELECT COALESCE(MAX(uid), 0) + 1 FROM messages WHERE folder_id = ?1",
+                    "SELECT MIN(COALESCE(MIN(uid), 0), 0) - 1 FROM messages WHERE folder_id = ?1",
                     params![dest_folder_id],
                     |r| r.get(0),
                 )?;
@@ -1514,7 +1548,8 @@ fn row_to_message_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSu
         folder_id: row.get(4)?,
         folder_name: row.get(5)?,
         folder_role: FolderRole::from_str(&role_str).unwrap_or(FolderRole::Custom),
-        uid: row.get::<_, i64>(7)? as u32,
+        // Negative UIDs mark locally moved messages whose server UID is not known yet.
+        uid: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
         message_id_header: row.get(8)?,
         thread_id: row.get(9)?,
         subject: row.get(10)?,

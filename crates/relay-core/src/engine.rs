@@ -746,6 +746,12 @@ impl RelayEngine {
                     }
                 };
 
+                if op.uid == 0 {
+                    matches[op.match_index].error = Some(uid_pending_error().to_string());
+                    error_count += 1;
+                    continue;
+                }
+
                 let disposition = if op.move_to_trash {
                     imap_client::BatchDisposition::MoveToTrash {
                         trash_remote: trash_folder.as_ref().map(|f| f.remote_name.clone()),
@@ -885,19 +891,26 @@ impl RelayEngine {
                                 }
                             }
                             imap_client::BatchDisposition::Archive { .. } => {
-                                if let Some(ref af) = archive_folder {
-                                    let _ = self.db.move_message_local(&op.message_id, &af.id);
-                                } else {
+                                let left_gmail_inbox = self
+                                    .db
+                                    .get_folder(&op.source_folder_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|f| {
+                                        imap_client::archives_by_leaving_inbox(
+                                            &account,
+                                            &f.remote_name,
+                                        )
+                                    });
+                                if left_gmail_inbox {
                                     let _ = self.db.delete_message_local(&op.message_id);
+                                } else if let Some(ref af) = archive_folder {
+                                    let _ = self.db.move_message_local(&op.message_id, &af.id);
                                 }
                             }
                             imap_client::BatchDisposition::MoveToTrash { .. } => {
                                 if let Some(ref tf) = trash_folder {
-                                    if op.source_folder_id != tf.id {
-                                        let _ = self.db.move_message_local(&op.message_id, &tf.id);
-                                    }
-                                } else {
-                                    let _ = self.db.delete_message_local(&op.message_id);
+                                    let _ = self.db.move_message_local(&op.message_id, &tf.id);
                                 }
                             }
                         }
@@ -1138,6 +1151,41 @@ impl RelayEngine {
         self.db.get_inbox_summary(recent_limit)
     }
 
+    /// The message's server UID. A message Relay just moved has none yet, so look it up by
+    /// Message-ID rather than risk acting on a different email.
+    async fn resolve_remote_uid(
+        &self,
+        msg: &MessageSummary,
+        account: &Account,
+        folder: &Folder,
+        secret: &str,
+    ) -> Result<u32> {
+        if msg.uid != 0 {
+            return Ok(msg.uid);
+        }
+        let header = msg
+            .message_id_header
+            .clone()
+            .ok_or_else(uid_pending_error)?;
+        let account = account.clone();
+        let secret = secret.to_string();
+        let remote_folder = folder.remote_name.clone();
+        let lookup_header = header.clone();
+        let uid = tokio::task::spawn_blocking(move || {
+            imap_client::find_uid_by_message_id_remote(
+                &account,
+                &secret,
+                &remote_folder,
+                &lookup_header,
+            )
+        })
+        .await
+        .map_err(|e| RelayError::Other(e.to_string()))??
+        .ok_or_else(uid_pending_error)?;
+        self.db.adopt_pending_uid(&folder.id, &header, uid)?;
+        Ok(uid)
+    }
+
     pub async fn mark_message(
         &self,
         message_id: &str,
@@ -1160,7 +1208,9 @@ impl RelayEngine {
 
         // Sync flag change to IMAP server.
         let secret = self.resolve_auth_secret(&account).await?;
-        let uid = msg.summary.uid;
+        let uid = self
+            .resolve_remote_uid(&msg.summary, &account, &folder, &secret)
+            .await?;
         let remote_folder = folder.remote_name;
         tokio::task::spawn_blocking(move || {
             imap_client::set_message_flags_remote(
@@ -1190,11 +1240,22 @@ impl RelayEngine {
         let archive_folder = self
             .db
             .find_folder_by_role(&account.id, FolderRole::Archive)?;
+        let left_gmail_inbox =
+            imap_client::archives_by_leaving_inbox(&account, &folder.remote_name);
+        if !left_gmail_inbox {
+            match archive_folder {
+                None => return Err(imap_client::no_archive_folder_error()),
+                Some(ref af) if af.id == folder.id => return Ok(()),
+                Some(_) => {}
+            }
+        }
         let secret = self.resolve_auth_secret(&account).await?;
 
         let dest_remote = archive_folder.as_ref().map(|f| f.remote_name.clone());
         let src_remote = folder.remote_name.clone();
-        let uid = msg.summary.uid;
+        let uid = self
+            .resolve_remote_uid(&msg.summary, &account, &folder, &secret)
+            .await?;
 
         tokio::task::spawn_blocking(move || {
             imap_client::archive_message_remote(
@@ -1208,10 +1269,12 @@ impl RelayEngine {
         .await
         .map_err(|e| RelayError::Other(e.to_string()))??;
 
-        if let Some(af) = archive_folder {
-            self.db.move_message_local(message_id, &af.id)?;
-        } else {
-            self.db.delete_message_local(message_id)?;
+        match archive_folder {
+            Some(af) if !left_gmail_inbox => self.db.move_message_local(message_id, &af.id)?,
+            // Gmail now only has it in All Mail, which Relay syncs on demand.
+            _ => {
+                self.db.delete_message_local(message_id)?;
+            }
         }
         Ok(())
     }
@@ -1232,11 +1295,16 @@ impl RelayEngine {
             .ok_or_else(|| {
                 RelayError::NotFound(format!("Destination folder '{dest_selector}' not found"))
             })?;
+        if dest_folder.id == src_folder.id {
+            return Ok(());
+        }
 
         let secret = self.resolve_auth_secret(&account).await?;
         let src_remote = src_folder.remote_name.clone();
         let dest_remote = dest_folder.remote_name.clone();
-        let uid = msg.summary.uid;
+        let uid = self
+            .resolve_remote_uid(&msg.summary, &account, &src_folder, &secret)
+            .await?;
 
         tokio::task::spawn_blocking(move || {
             imap_client::move_message_remote(&account, &secret, &src_remote, &dest_remote, uid)
@@ -1259,11 +1327,21 @@ impl RelayEngine {
             .get_folder(&msg.summary.folder_id)?
             .ok_or_else(|| RelayError::NotFound("Folder not found".to_string()))?;
         let trash_folder = self.db.find_folder_by_role(&account.id, FolderRole::Trash)?;
+        if !permanent {
+            if src_folder.role == FolderRole::Trash {
+                return Err(imap_client::already_in_trash_error());
+            }
+            if trash_folder.is_none() {
+                return Err(imap_client::no_trash_folder_error());
+            }
+        }
         let secret = self.resolve_auth_secret(&account).await?;
 
         let src_remote = src_folder.remote_name.clone();
         let trash_remote = trash_folder.as_ref().map(|f| f.remote_name.clone());
-        let uid = msg.summary.uid;
+        let uid = self
+            .resolve_remote_uid(&msg.summary, &account, &src_folder, &secret)
+            .await?;
 
         tokio::task::spawn_blocking(move || {
             imap_client::delete_message_remote(
@@ -1278,13 +1356,12 @@ impl RelayEngine {
         .await
         .map_err(|e| RelayError::Other(e.to_string()))??;
 
-        if !permanent && src_folder.role != FolderRole::Trash {
-            if let Some(tf) = trash_folder {
-                self.db.move_message_local(message_id, &tf.id)?;
-                return Ok(());
+        match trash_folder {
+            Some(tf) if !permanent => self.db.move_message_local(message_id, &tf.id)?,
+            _ => {
+                self.db.delete_message_local(message_id)?;
             }
         }
-        self.db.delete_message_local(message_id)?;
         Ok(())
     }
 
@@ -1303,8 +1380,10 @@ impl RelayEngine {
             .get_folder(&msg.summary.folder_id)?
             .ok_or_else(|| RelayError::NotFound("Folder not found".to_string()))?;
         let secret = self.resolve_auth_secret(&account).await?;
+        let uid = self
+            .resolve_remote_uid(&msg.summary, &account, &folder, &secret)
+            .await?;
         let remote_folder = folder.remote_name;
-        let uid = msg.summary.uid;
 
         let raw = tokio::task::spawn_blocking(move || {
             imap_client::fetch_raw_message_remote(&account, &secret, &remote_folder, uid)
@@ -1463,6 +1542,13 @@ impl RelayEngine {
     }
 }
 
+fn uid_pending_error() -> RelayError {
+    RelayError::Imap(
+        "This message was just moved and the server has not confirmed its new location yet. Sync and try again."
+            .to_string(),
+    )
+}
+
 fn validate_folder_name(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -1480,4 +1566,103 @@ fn validate_folder_name(name: &str) -> Result<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::UpsertMessageInput;
+
+    fn setup(provider: ProviderKind) -> (RelayEngine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("relay-engine-{}", Uuid::new_v4()));
+        let engine = RelayEngine::open_in_memory(dir.clone()).unwrap();
+        engine
+            .db
+            .insert_account(&Account {
+                id: "acc-1".to_string(),
+                email: "me@example.com".to_string(),
+                display_name: "Me".to_string(),
+                provider,
+                auth_method: AuthMethod::AppPassword,
+                imap_host: "localhost".to_string(),
+                imap_port: 1,
+                smtp_host: "localhost".to_string(),
+                smtp_port: 1,
+                smtp_use_ssl: true,
+                auto_saves_sent: true,
+                oauth_client_id: None,
+                last_synced_at: None,
+                last_sync_error: None,
+                created_at: "2026-12-26T00:00:00Z".to_string(),
+            })
+            .unwrap();
+        (engine, dir)
+    }
+
+    fn add_message(engine: &RelayEngine, folder_name: &str, role: FolderRole) -> String {
+        let folder = engine
+            .db
+            .upsert_folder("acc-1", folder_name, folder_name, role, "/")
+            .unwrap();
+        engine
+            .db
+            .upsert_message_with_attachments(&UpsertMessageInput {
+                account_id: "acc-1".to_string(),
+                folder_id: folder.id,
+                uid: 7,
+                message_id_header: None,
+                thread_id: "t".to_string(),
+                subject: "s".to_string(),
+                from_name: String::new(),
+                from_email: String::new(),
+                to_addrs: vec![],
+                cc_addrs: vec![],
+                reply_to: None,
+                in_reply_to: None,
+                references_header: None,
+                date_ts: 1,
+                date_iso: String::new(),
+                snippet: String::new(),
+                body_text: String::new(),
+                body_html: None,
+                is_read: false,
+                is_starred: false,
+                is_answered: false,
+                size_bytes: 0,
+                attachments: vec![],
+            })
+            .unwrap()
+    }
+
+    // No password is stored, so anything that got past the guards would fail with an Auth error.
+    #[tokio::test]
+    async fn refused_archive_and_delete_keep_the_local_message() {
+        let (engine, dir) = setup(ProviderKind::Custom);
+        let id = add_message(&engine, "INBOX", FolderRole::Inbox);
+
+        let err = engine.archive_message(&id).await.unwrap_err();
+        assert!(err.to_string().contains("no Archive folder"), "{err}");
+        let err = engine.delete_message(&id, false).await.unwrap_err();
+        assert!(err.to_string().contains("No Trash folder"), "{err}");
+        assert!(engine.get_message(&id).is_ok());
+
+        let trashed = add_message(&engine, "Trash", FolderRole::Trash);
+        let err = engine.delete_message(&trashed, false).await.unwrap_err();
+        assert!(err.to_string().contains("already in Trash"), "{err}");
+        assert!(engine.get_message(&trashed).is_ok());
+
+        // An explicit permanent delete passes the guard and reaches authentication.
+        let err = engine.delete_message(&trashed, true).await.unwrap_err();
+        assert!(matches!(err, RelayError::Auth(_)), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn gmail_inbox_archives_without_an_archive_folder() {
+        let (engine, dir) = setup(ProviderKind::Gmail);
+        let id = add_message(&engine, "INBOX", FolderRole::Inbox);
+        let err = engine.archive_message(&id).await.unwrap_err();
+        assert!(matches!(err, RelayError::Auth(_)), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

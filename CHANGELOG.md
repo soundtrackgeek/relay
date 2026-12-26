@@ -5,6 +5,21 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-26
+
+### Fixed
+- **Compose no longer loses text**: background syncs reset the compose window to its starting content. It now resets only when a different message is opened, asks before discarding unsaved changes, and restores Bcc when reopening a draft.
+- **Actions on just-moved mail can no longer hit a different email**: Relay guessed the server UID after a move. It now treats the UID as unknown, looks it up by `Message-ID` when needed, and refuses the action if there is no single match.
+- **"Move to Trash" never deletes permanently**: it is refused when no Trash folder is known or the message is already in Trash. This also closes a way around `mcp_allow_delete=false` for MCP agents and rules.
+- **Archiving without an Archive folder** now reports an error instead of removing the message from Relay while leaving it on the server.
+- **Mail deleted or moved in another client** is now removed from Relay on every sync of that folder, not just the first one.
+
+### Changed
+- Deleting a message that is already in Trash asks for confirmation in the app, and needs `--permanent` in `relay-cli` or `permanent: true` over MCP.
+
+### Added
+- Regression tests for sync, moves, archive, and delete, including sync tests against an in-process fake IMAP server.
+
 ## [0.1.7] - 2026-12-19
 
 ### Fixed

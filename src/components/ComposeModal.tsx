@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Save, Send, X } from "lucide-react";
 import { api } from "../api/tauri";
 import type { AccountWithStats, ComposeSeed } from "../types/relay";
@@ -25,28 +25,55 @@ export function ComposeModal({
   const [draftId, setDraftId] = useState<string | null>(seed?.draftId ?? null);
   const [to, setTo] = useState(seed?.to ?? "");
   const [cc, setCc] = useState(seed?.cc ?? "");
-  const [bcc, setBcc] = useState("");
-  const [showCcBcc, setShowCcBcc] = useState(Boolean(seed?.cc));
+  const [bcc, setBcc] = useState(seed?.bcc ?? "");
+  const [showCcBcc, setShowCcBcc] = useState(Boolean(seed?.cc || seed?.bcc));
   const [subject, setSubject] = useState(seed?.subject ?? "");
   const [body, setBody] = useState(seed?.body ?? "");
   const [sending, setSending] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const contentKey = (fields: string[]) => JSON.stringify(fields);
+  const savedContentRef = useRef(contentKey([to, cc, bcc, subject, body]));
+
+  // Reset only for a new seed. `accounts` is replaced on every background sync, and
+  // depending on it here would wipe whatever the user has typed.
   useEffect(() => {
-    setAccountId(seed?.accountId || accounts[0]?.id || "");
+    setAccountId(seed?.accountId || "");
     setDraftId(seed?.draftId ?? null);
     setTo(seed?.to ?? "");
     setCc(seed?.cc ?? "");
-    setShowCcBcc(Boolean(seed?.cc));
+    setBcc(seed?.bcc ?? "");
+    setShowCcBcc(Boolean(seed?.cc || seed?.bcc));
     setSubject(seed?.subject ?? "");
     setBody(seed?.body ?? "");
     setError(null);
-  }, [seed, accounts]);
+    savedContentRef.current = contentKey([
+      seed?.to ?? "",
+      seed?.cc ?? "",
+      seed?.bcc ?? "",
+      seed?.subject ?? "",
+      seed?.body ?? "",
+    ]);
+  }, [seed]);
+
+  // Pick a sender if none is set, or if the chosen account was removed.
+  useEffect(() => {
+    if (accounts.length > 0 && !accounts.some((a) => a.id === accountId)) {
+      setAccountId(accounts[0].id);
+    }
+  }, [accounts, accountId]);
+
+  const handleClose = () => {
+    const isDirty = contentKey([to, cc, bcc, subject, body]) !== savedContentRef.current;
+    if (isDirty && !window.confirm("Discard unsaved changes to this message?")) return;
+    onClose();
+  };
 
   const handleSaveDraft = async () => {
     setSaving(true);
     setError(null);
+    const savedContent = contentKey([to, cc, bcc, subject, body]);
     try {
       const saved = await api.saveDraft({
         id: draftId,
@@ -60,6 +87,7 @@ export function ComposeModal({
         references_header: seed?.referencesHeader ?? null,
       });
       setDraftId(saved.id);
+      savedContentRef.current = savedContent;
       onDraftSaved();
     } catch (e) {
       setError(String(e));
@@ -98,11 +126,11 @@ export function ComposeModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleClose}>
       <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 className="modal-title">New Message</h2>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">
+          <button className="icon-btn" onClick={handleClose} aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -200,7 +228,7 @@ export function ComposeModal({
             {saving ? "Saving…" : "Save Draft"}
           </button>
           <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn" onClick={onClose}>
+            <button className="btn" onClick={handleClose}>
               Cancel
             </button>
             <button

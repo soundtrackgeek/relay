@@ -90,6 +90,8 @@ relay-cli rules list --json
 relay-cli rules run --dry-run
 relay-cli messages mark <message-id> --read --star
 relay-cli messages archive <message-id>
+relay-cli messages delete <message-id>              # Move to Trash
+relay-cli messages delete <message-id> --permanent  # Required for mail already in Trash
 relay-cli drafts create --account you@gmail.com --to alice@example.com --subject "Hello" --body "Draft text"
 relay-cli send --account you@gmail.com --to alice@example.com --subject "Hello" --body "Hi!" --dry-run
 
@@ -108,6 +110,8 @@ Relay exposes **23 MCP tools**, **4 resources + 2 URI templates**, and **3 promp
 - **Prompts**: `daily_briefing`, `triage_inbox`, `draft_reply`
 
 > **Safety defaults**: `mcp_allow_send` and `mcp_allow_delete` (permanent delete & `delete_folder`) are **off** by default. Agents can safely search, summarize, create folders/labels, manage/preview filter rules (auto-run on every sync), organize, move to Trash, and create drafts without sending emails unless you explicitly opt in via **Settings → AI & MCP** or `relay-cli config set mcp_allow_send true`.
+
+> A delete without `permanent` only ever moves mail to Trash. If the message is already there, or the account has no known Trash folder, Relay refuses instead of deleting it permanently.
 
 ### Folders/Labels & Automated Rules
 - **Folders / Labels**: Create real Gmail labels (including nested `Finance/Receipts`) and Yahoo Mail folders natively via IMAP using the `+` button next to an account in the sidebar, `relay-cli folders create`, or the `create_folder` MCP tool. Folder names containing spaces, `&`, or Unicode characters are automatically quoted and encoded via IMAP Modified UTF-7 (RFC 3501). System folders (`INBOX`, `Sent`, `Drafts`, `Trash`, `Spam`, etc.) cannot be renamed or deleted.
