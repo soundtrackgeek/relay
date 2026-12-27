@@ -35,6 +35,10 @@ export function ComposeModal({
 
   const contentKey = (fields: string[]) => JSON.stringify(fields);
   const savedContentRef = useRef(contentKey([to, cc, bcc, subject, body]));
+  const savedAccountIdRef = useRef(accountId);
+
+  const sender = accounts.find((a) => a.id === accountId);
+  const lastSenderRef = useRef(sender);
 
   // Reset only for a new seed. `accounts` is replaced on every background sync, and
   // depending on it here would wipe whatever the user has typed.
@@ -48,6 +52,7 @@ export function ComposeModal({
     setSubject(seed?.subject ?? "");
     setBody(seed?.body ?? "");
     setError(null);
+    savedAccountIdRef.current = seed?.accountId || "";
     savedContentRef.current = contentKey([
       seed?.to ?? "",
       seed?.cc ?? "",
@@ -57,15 +62,27 @@ export function ComposeModal({
     ]);
   }, [seed]);
 
-  // Pick a sender if none is set, or if the chosen account was removed.
+  // Pick a default sender only if none is set. If the chosen account was removed, keep it
+  // selected (saving and sending are blocked) so mail never goes out from another account.
   useEffect(() => {
-    if (accounts.length > 0 && !accounts.some((a) => a.id === accountId)) {
+    if (!accountId && accounts.length > 0) {
       setAccountId(accounts[0].id);
+      savedAccountIdRef.current = accounts[0].id;
     }
   }, [accounts, accountId]);
 
+  // Remember the sender so it can still be named after its account is removed.
+  useEffect(() => {
+    if (sender) lastSenderRef.current = sender;
+  }, [sender]);
+
+  const removedSender =
+    lastSenderRef.current?.id === accountId ? lastSenderRef.current : undefined;
+
   const handleClose = () => {
-    const isDirty = contentKey([to, cc, bcc, subject, body]) !== savedContentRef.current;
+    const isDirty =
+      accountId !== savedAccountIdRef.current ||
+      contentKey([to, cc, bcc, subject, body]) !== savedContentRef.current;
     if (isDirty && !window.confirm("Discard unsaved changes to this message?")) return;
     onClose();
   };
@@ -88,6 +105,7 @@ export function ComposeModal({
       });
       setDraftId(saved.id);
       savedContentRef.current = savedContent;
+      savedAccountIdRef.current = accountId;
       onDraftSaved();
     } catch (e) {
       setError(String(e));
@@ -139,18 +157,32 @@ export function ComposeModal({
           {error && <div className="callout callout-error">{error}</div>}
 
           <div className="field">
-            <label>From</label>
+            <label htmlFor="compose-from">From</label>
             <select
+              id="compose-from"
               className="select"
               value={accountId}
               onChange={(e) => setAccountId(e.target.value)}
             >
+              {accountId && !sender && (
+                <option value={accountId} disabled>
+                  {removedSender
+                    ? `${removedSender.display_name} <${removedSender.email}> (unavailable)`
+                    : "Unavailable account"}
+                </option>
+              )}
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
                   {acc.display_name} &lt;{acc.email}&gt; ({acc.provider})
                 </option>
               ))}
             </select>
+            {accountId && !sender && (
+              <div className="callout callout-error" role="alert">
+                This account is no longer available in Relay. Choose another sender to save or
+                send.
+              </div>
+            )}
           </div>
 
           <div className="field">
@@ -222,7 +254,7 @@ export function ComposeModal({
           <button
             className="btn"
             onClick={handleSaveDraft}
-            disabled={saving || sending || !accountId}
+            disabled={saving || sending || !sender}
           >
             <Save size={14} />
             {saving ? "Saving…" : "Save Draft"}
@@ -234,7 +266,7 @@ export function ComposeModal({
             <button
               className="btn btn-primary"
               onClick={handleSend}
-              disabled={sending || !accountId}
+              disabled={sending || !sender}
             >
               <Send size={14} />
               {sending ? "Sending…" : "Send"}

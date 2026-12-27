@@ -173,11 +173,12 @@ relay-cli config set agy_default_model gemini-helium
 
 ## Development
 
-Prerequisites: Rust stable (MSVC toolchain on Windows), Node.js 20+, and WebView2 Runtime.
+Prerequisites: Rust stable (MSVC toolchain on Windows), Node.js 22.22.2+, and WebView2 Runtime.
 
 ```bash
 npm install
 npm run build         # TypeScript check + Vite bundle
+npm test              # Frontend tests (Vitest)
 cargo test --workspace
 cargo clippy --workspace --all-targets
 npm run tauri:dev     # Run desktop app in dev mode
