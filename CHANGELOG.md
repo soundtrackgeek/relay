@@ -5,6 +5,23 @@ All notable changes to Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-01
+
+### Added
+- **Search covers the whole mailbox**: after showing matches from downloaded mail, Relay also searches the Gmail and Yahoo servers and adds matches as they arrive, including old mail and folders that were never synced. Each search downloads at most the newest 100 matches per folder and 400 per account, and the app says when there were more or when a server search was incomplete.
+- `relay-cli messages search --server` and a `server` option on the `search_messages` MCP tool.
+- Search results show which folder each message is in.
+
+### Changed
+- Search results in the app are sorted newest first, up to 500.
+- Gmail All Mail copies of mail cached in another folder are hidden from search results and threads.
+
+### Fixed
+- Searching inside a custom folder searched every custom folder in the account.
+- The Starred view and Starred filter were ignored while searching.
+- `relay-cli messages search --folder` and the MCP `folder` argument ignored custom folder names.
+- Archiving a message that is only in Gmail's All Mail no longer asks for an Archive folder, since it is already archived.
+
 ## [0.1.9] - 2026-12-27
 
 ### Fixed

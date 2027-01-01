@@ -274,6 +274,9 @@ enum MessagesAction {
         folder: Option<String>,
         #[arg(long)]
         unread: bool,
+        /// Also search the mail server, including mail Relay has not downloaded
+        #[arg(long)]
+        server: bool,
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
@@ -741,20 +744,40 @@ async fn main() -> Result<()> {
                 account,
                 folder,
                 unread,
+                server,
                 limit,
             } => {
                 let folder_role = folder
                     .as_deref()
                     .and_then(|f| FolderRole::from_str(f).ok())
                     .filter(|r| *r != FolderRole::Custom);
-                let msgs = engine.search_messages(SearchRequest {
+                let mut req = SearchRequest {
                     query,
                     account_id: account,
                     folder_role,
+                    folder_name: folder,
                     unread_only: unread,
                     limit: Some(limit),
-                    offset: None,
-                })?;
+                    ..Default::default()
+                };
+                if server {
+                    let results = engine
+                        .search_server(req.clone(), Default::default(), |_| {})
+                        .await?;
+                    for res in results {
+                        for err in &res.errors {
+                            eprintln!("Server search, {}: {err}", res.account_email);
+                        }
+                        if res.truncated {
+                            eprintln!(
+                                "Server search, {}: too many matches, only the newest were downloaded.",
+                                res.account_email
+                            );
+                        }
+                        req.include_ids.extend(res.message_ids);
+                    }
+                }
+                let msgs = engine.search_messages(req)?;
                 if cli.json {
                     print_json(&msgs)?;
                 } else if msgs.is_empty() {

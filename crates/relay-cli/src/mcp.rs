@@ -275,14 +275,15 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "search_messages",
-                "description": "Fast full-text SQLite FTS5 search across subject, sender, recipients, and body text.",
+                "description": "Fast full-text SQLite FTS5 search across subject, sender, recipients, and body text. Covers only mail Relay has downloaded (recent mail); set server=true to search the full mailbox.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Search query (supports keywords, email addresses, invoice numbers)." },
                         "account": { "type": "string" },
-                        "folder": { "type": "string", "description": "Optional folder role (inbox, sent, archive, etc.)." },
+                        "folder": { "type": "string", "description": "Optional folder role (inbox, sent, archive, etc.) or folder name." },
                         "unread_only": { "type": "boolean" },
+                        "server": { "type": "boolean", "description": "Also search the mail server for mail not downloaded yet. Slower (default false)." },
                         "limit": { "type": "integer", "description": "Max results (default 25)." },
                         "offset": { "type": "integer" }
                     },
@@ -639,10 +640,11 @@ async fn handle_tools_call(
                 .and_then(|v| v.as_str())
                 .and_then(|f| FolderRole::from_str(f).ok())
                 .filter(|r| *r != FolderRole::Custom);
-            let req = SearchRequest {
+            let mut req = SearchRequest {
                 query,
                 account_id: args.get("account").and_then(|v| v.as_str()).map(String::from),
                 folder_role,
+                folder_name: args.get("folder").and_then(|v| v.as_str()).map(String::from),
                 unread_only: args
                     .get("unread_only")
                     .and_then(|v| v.as_bool())
@@ -656,7 +658,32 @@ async fn handle_tools_call(
                     .get("offset")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize),
+                ..Default::default()
             };
+            if args.get("server").and_then(|v| v.as_bool()).unwrap_or(false) {
+                match engine
+                    .search_server(req.clone(), Default::default(), |_| {})
+                    .await
+                {
+                    Ok(results) => {
+                        // Partial results would look complete, so a failure is reported as one.
+                        let errors: Vec<String> = results
+                            .iter()
+                            .flat_map(|r| {
+                                r.errors.iter().map(move |e| format!("{}: {e}", r.account_email))
+                            })
+                            .collect();
+                        if !errors.is_empty() {
+                            return Ok(tool_error(&format!(
+                                "Server search incomplete ({}). Matches found so far are cached; retry without server=true to list them.",
+                                errors.join("; ")
+                            )));
+                        }
+                        req.include_ids = results.into_iter().flat_map(|r| r.message_ids).collect();
+                    }
+                    Err(e) => return Ok(tool_error(&e.to_string())),
+                }
+            }
             engine
                 .search_messages(req)
                 .and_then(|v| serde_json::to_value(v).map_err(Into::into))

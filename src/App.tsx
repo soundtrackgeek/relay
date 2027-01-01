@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api/tauri";
 import { AccountModal } from "./components/AccountModal";
 import { AiDrawer } from "./components/AiDrawer";
@@ -8,6 +8,7 @@ import { MessageList } from "./components/MessageList";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { useServerSearch } from "./hooks/useServerSearch";
 import type {
   AccountWithStats,
   AppInfo,
@@ -18,6 +19,7 @@ import type {
   MessageDetail,
   MessageSummary,
   ProviderKind,
+  SearchRequest,
   SelectedView,
   UpdateStatus,
 } from "./types/relay";
@@ -134,6 +136,24 @@ export function App() {
     }
   }, [pushToast]);
 
+  const searchRequest = useMemo<SearchRequest | null>(() => {
+    const query = debouncedQuery.trim();
+    if (!query || selectedView.kind === "drafts") return null;
+    return {
+      query,
+      account_id: selectedView.accountId,
+      folder_id: selectedView.folderId,
+      unread_only: filterMode === "unread",
+      starred_only: selectedView.kind === "starred" || filterMode === "starred",
+    };
+  }, [debouncedQuery, selectedView, filterMode]);
+
+  const { status: serverSearch, getHitIds } = useServerSearch(
+    searchRequest,
+    () => refreshMessagesRef.current(),
+    () => refreshMetadataRef.current(),
+  );
+
   const refreshMessages = useCallback(async () => {
     const seq = ++messageFetchSeqRef.current;
 
@@ -150,15 +170,14 @@ export function App() {
     setLoadingMessages(true);
     try {
       let list: MessageSummary[];
-      if (debouncedQuery.trim()) {
+      if (searchRequest) {
         list = await api.searchMessages({
-          query: debouncedQuery.trim(),
-          account_id: selectedView.accountId,
-          folder_role:
-            selectedView.kind === "unified_inbox" ? undefined : selectedView.folderRole,
-          unread_only: filterMode === "unread",
-          limit: 100,
+          ...searchRequest,
+          include_ids: getHitIds(searchRequest),
+          limit: 500,
         });
+        // Newest first, so server matches slot into place as they arrive.
+        list.sort((a, b) => b.date_ts - a.date_ts);
       } else {
         list = await api.listMessages({
           account_id: selectedView.accountId,
@@ -180,7 +199,7 @@ export function App() {
         setLoadingMessages(false);
       }
     }
-  }, [selectedView, debouncedQuery, filterMode, pushToast]);
+  }, [selectedView, searchRequest, getHitIds, filterMode, pushToast]);
 
   useEffect(() => {
     refreshMetadataRef.current = refreshMetadata;
@@ -552,6 +571,7 @@ export function App() {
           drafts={drafts}
           selectedMessageId={selectedMessage?.id ?? null}
           searchQuery={searchQuery}
+          serverSearch={serverSearch}
           filterMode={filterMode}
           isLoading={loadingMessages}
           searchInputRef={searchInputRef}

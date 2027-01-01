@@ -1,7 +1,9 @@
 use crate::db::{Database, UpsertMessageInput};
 use crate::error::{RelayError, Result};
 use crate::mime::parse_raw_email;
-use crate::models::{Account, AuthMethod, Folder, FolderRole, ProviderKind};
+use crate::models::{
+    Account, AuthMethod, Folder, FolderRole, ProviderKind, SearchRequest, ServerSearchResult,
+};
 use crate::oauth::build_xoauth2_string;
 use crate::providers::{classify_folder_role, clean_display_name};
 use imap::types::{Flag, NameAttribute};
@@ -10,6 +12,7 @@ use native_tls::{TlsConnector, TlsStream};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 type ImapSession = Session<TlsStream<TcpStream>>;
@@ -251,66 +254,12 @@ fn sync_folder_with_session<T: Read + Write>(
 
     let mut highest_uid = last_uid;
     for chunk in uids_to_fetch.chunks(25) {
-        let seq = chunk
-            .iter()
-            .map(|u| u.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let fetches = session.uid_fetch(&seq, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")?;
-
-        for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else {
-                continue;
-            };
-            if uid > highest_uid {
-                highest_uid = uid;
+        for (uid, stored) in fetch_and_store(session, account, folder, db, chunk)? {
+            highest_uid = highest_uid.max(uid);
+            if let Some(msg_id) = stored {
+                delta.new_message_ids.push(msg_id);
+                delta.new_messages += 1;
             }
-            let Some(raw_body) = fetch.body() else {
-                continue;
-            };
-            let parsed = parse_raw_email(raw_body);
-            let (is_read, is_starred, is_answered) = parse_flags(fetch.flags());
-
-            let (date_ts, date_iso) = if parsed.date_ts > 0 {
-                (parsed.date_ts, parsed.date_iso)
-            } else if let Some(internal) = fetch.internal_date() {
-                (internal.timestamp(), internal.to_rfc3339())
-            } else {
-                (parsed.date_ts, parsed.date_iso)
-            };
-
-            if let Some(ref header) = parsed.message_id_header {
-                db.adopt_pending_uid(&folder.id, header, uid)?;
-            }
-
-            let size_bytes = fetch.size.unwrap_or(raw_body.len() as u32) as u64;
-            let msg_id = db.upsert_message_with_attachments(&UpsertMessageInput {
-                account_id: account.id.clone(),
-                folder_id: folder.id.clone(),
-                uid,
-                message_id_header: parsed.message_id_header,
-                thread_id: parsed.thread_id,
-                in_reply_to: parsed.in_reply_to,
-                references_header: parsed.references_header,
-                subject: parsed.subject,
-                from_name: parsed.from_name,
-                from_email: parsed.from_email,
-                to_addrs: parsed.to_addrs,
-                cc_addrs: parsed.cc_addrs,
-                reply_to: parsed.reply_to,
-                date_ts,
-                date_iso,
-                snippet: parsed.snippet,
-                body_text: parsed.body_text,
-                body_html: parsed.body_html,
-                is_read,
-                is_starred,
-                is_answered,
-                size_bytes,
-                attachments: parsed.attachments,
-            })?;
-            delta.new_message_ids.push(msg_id);
-            delta.new_messages += 1;
         }
     }
 
@@ -342,6 +291,305 @@ fn sync_folder_with_session<T: Read + Write>(
     db.update_folder_sync_cursor(&folder.id, remote_uid_validity, highest_uid)?;
     db.recompute_folder_unread_count(&folder.id)?;
     Ok(delta)
+}
+
+/// Download messages by UID into the cache. Returns each UID with its local id, or `None` if the
+/// server sent no body for it.
+fn fetch_and_store<T: Read + Write>(
+    session: &mut Session<T>,
+    account: &Account,
+    folder: &Folder,
+    db: &Database,
+    uids: &[u32],
+) -> Result<Vec<(u32, Option<String>)>> {
+    let seq = uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let fetches = session.uid_fetch(&seq, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")?;
+
+    let mut stored = Vec::new();
+    for fetch in fetches.iter() {
+        let Some(uid) = fetch.uid else {
+            continue;
+        };
+        let Some(raw_body) = fetch.body() else {
+            stored.push((uid, None));
+            continue;
+        };
+        let parsed = parse_raw_email(raw_body);
+        let (is_read, is_starred, is_answered) = parse_flags(fetch.flags());
+
+        let (date_ts, date_iso) = if parsed.date_ts > 0 {
+            (parsed.date_ts, parsed.date_iso)
+        } else if let Some(internal) = fetch.internal_date() {
+            (internal.timestamp(), internal.to_rfc3339())
+        } else {
+            (parsed.date_ts, parsed.date_iso)
+        };
+
+        if let Some(ref header) = parsed.message_id_header {
+            db.adopt_pending_uid(&folder.id, header, uid)?;
+        }
+
+        let size_bytes = fetch.size.unwrap_or(raw_body.len() as u32) as u64;
+        let msg_id = db.upsert_message_with_attachments(&UpsertMessageInput {
+            account_id: account.id.clone(),
+            folder_id: folder.id.clone(),
+            uid,
+            message_id_header: parsed.message_id_header,
+            thread_id: parsed.thread_id,
+            in_reply_to: parsed.in_reply_to,
+            references_header: parsed.references_header,
+            subject: parsed.subject,
+            from_name: parsed.from_name,
+            from_email: parsed.from_email,
+            to_addrs: parsed.to_addrs,
+            cc_addrs: parsed.cc_addrs,
+            reply_to: parsed.reply_to,
+            date_ts,
+            date_iso,
+            snippet: parsed.snippet,
+            body_text: parsed.body_text,
+            body_html: parsed.body_html,
+            is_read,
+            is_starred,
+            is_answered,
+            size_bytes,
+            attachments: parsed.attachments,
+        })?;
+        stored.push((uid, Some(msg_id)));
+    }
+    Ok(stored)
+}
+
+/// Most messages one server search downloads per folder, and per account.
+const SEARCH_FOLDER_LIMIT: usize = 100;
+const SEARCH_ACCOUNT_LIMIT: usize = 400;
+
+/// Build IMAP SEARCH criteria matching every word of `query` anywhere in a message.
+/// Returns `None` if the query has no searchable words.
+fn build_search_criteria(query: &str, unread_only: bool, starred_only: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    for token in query.split_whitespace() {
+        let word: String = token
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+            .collect();
+        if word.is_empty() || matches!(word.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT") {
+            continue;
+        }
+        if word.is_ascii() {
+            parts.push(format!("TEXT \"{word}\""));
+        } else {
+            // Quoted strings are ASCII-only, so send a non-synchronizing literal (RFC 7888).
+            parts.push(format!("TEXT {{{}+}}\r\n{word}", word.len()));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if unread_only {
+        parts.insert(0, "UNSEEN".to_string());
+    }
+    if starred_only {
+        parts.insert(0, "FLAGGED".to_string());
+    }
+    let criteria = parts.join(" ");
+    Some(if criteria.is_ascii() {
+        criteria
+    } else {
+        format!("CHARSET UTF-8 {criteria}")
+    })
+}
+
+/// Search `folders` on the mail server, downloading matches that are not cached yet.
+/// `on_hits` receives local ids as they become available. Set `cancelled` to stop early.
+pub fn search_folders_blocking(
+    account: &Account,
+    secret: &str,
+    folders: &[Folder],
+    db: &Database,
+    req: &SearchRequest,
+    cancelled: &AtomicBool,
+    on_hits: &dyn Fn(&[String]),
+) -> Result<ServerSearchResult> {
+    let mut session = connect_session(account, secret)?;
+    let result =
+        search_folders_with_session(&mut session, account, folders, db, req, cancelled, on_hits)?;
+    let _ = session.logout();
+    Ok(result)
+}
+
+fn search_folders_with_session<T: Read + Write>(
+    session: &mut Session<T>,
+    account: &Account,
+    folders: &[Folder],
+    db: &Database,
+    req: &SearchRequest,
+    cancelled: &AtomicBool,
+    on_hits: &dyn Fn(&[String]),
+) -> Result<ServerSearchResult> {
+    let mut result = ServerSearchResult {
+        account_email: account.email.clone(),
+        ..Default::default()
+    };
+    let Some(criteria) = build_search_criteria(&req.query, req.unread_only, req.starred_only)
+    else {
+        return Ok(result);
+    };
+    let mut budget = SEARCH_ACCOUNT_LIMIT;
+
+    for folder in folders {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut hits = FolderHits::default();
+        let outcome = search_folder(
+            session, account, folder, db, &criteria, cancelled, &mut budget, &mut hits, on_hits,
+        );
+        result.message_ids.append(&mut hits.ids);
+        result.truncated |= hits.truncated;
+        db.recompute_folder_unread_count(&folder.id)?;
+        match outcome {
+            Ok(()) => result.folders_searched += 1,
+            Err(e) => {
+                result.errors.push(format!("{}: {e}", folder.display_name));
+                // The connection is unusable after a transport failure; keep what was found.
+                if e.is_fatal {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct FolderHits {
+    ids: Vec<String>,
+    truncated: bool,
+}
+
+struct SearchError {
+    message: String,
+    is_fatal: bool,
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<imap::error::Error> for SearchError {
+    fn from(e: imap::error::Error) -> Self {
+        Self {
+            is_fatal: is_fatal_transport_error(&e),
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<RelayError> for SearchError {
+    fn from(e: RelayError) -> Self {
+        Self {
+            message: e.to_string(),
+            is_fatal: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_folder<T: Read + Write>(
+    session: &mut Session<T>,
+    account: &Account,
+    folder: &Folder,
+    db: &Database,
+    criteria: &str,
+    cancelled: &AtomicBool,
+    budget: &mut usize,
+    hits: &mut FolderHits,
+    on_hits: &dyn Fn(&[String]),
+) -> std::result::Result<(), SearchError> {
+    let mailbox = session.examine(&folder.remote_name)?;
+    if mailbox.exists == 0 {
+        return Ok(());
+    }
+    if let Some(current) = mailbox.uid_validity {
+        // Re-read: a sync may have updated the folder since the search started.
+        let known = db.get_folder(&folder.id)?.and_then(|f| f.uid_validity);
+        if known != Some(current) {
+            if known.is_some() {
+                db.clear_folder_messages(&folder.id)?;
+            }
+            db.set_folder_uid_validity(&folder.id, current)?;
+        }
+    }
+
+    let mut uids: Vec<u32> = session.uid_search(criteria)?.into_iter().collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    if uids.len() > SEARCH_FOLDER_LIMIT {
+        uids.truncate(SEARCH_FOLDER_LIMIT);
+        hits.truncated = true;
+    }
+
+    for chunk in uids.chunks(25) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for &uid in chunk {
+            match db.find_message_by_uid(&folder.id, uid)? {
+                Some(id) => found.push(id),
+                None => missing.push(uid),
+            }
+        }
+        if folder.role == FolderRole::AllMail && !missing.is_empty() {
+            // Most of All Mail is also in another folder; don't download those again.
+            for (uid, header) in fetch_message_id_headers(session, &missing)? {
+                if let Some(id) = db.find_message_outside_all_mail(&account.id, &header)? {
+                    found.push(id);
+                    missing.retain(|&u| u != uid);
+                }
+            }
+        }
+        if missing.len() > *budget {
+            missing.truncate(*budget);
+            hits.truncated = true;
+        }
+        *budget -= missing.len();
+        if !missing.is_empty() {
+            let stored = fetch_and_store(session, account, folder, db, &missing)?;
+            found.extend(stored.into_iter().filter_map(|(_, id)| id));
+        }
+        if !found.is_empty() {
+            on_hits(&found);
+            hits.ids.append(&mut found);
+        }
+    }
+    Ok(())
+}
+
+/// Message-IDs for the given UIDs. UIDs whose envelope can't be read are left out.
+fn fetch_message_id_headers<T: Read + Write>(
+    session: &mut Session<T>,
+    uids: &[u32],
+) -> std::result::Result<Vec<(u32, String)>, SearchError> {
+    let fetches = match session.uid_fetch(format_uid_sequence(uids), "(UID ENVELOPE)") {
+        Ok(f) => f,
+        Err(e) if is_fatal_transport_error(&e) => return Err(e.into()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(fetches
+        .iter()
+        .filter_map(|f| {
+            let header = f.envelope()?.message_id?;
+            Some((f.uid?, String::from_utf8_lossy(header).trim().to_string()))
+        })
+        .collect())
 }
 
 /// Look up a message's UID by its Message-ID header. Returns `None` unless exactly one message matches.
@@ -1151,7 +1399,12 @@ mod tests {
         assert!(!is_valid_mutf7("Økonomi"));
     }
 
-    use super::{find_uid_by_message_id, sync_folder_with_session};
+    use super::{
+        build_search_criteria, find_uid_by_message_id, search_folders_with_session,
+        sync_folder_with_session, SEARCH_FOLDER_LIMIT,
+    };
+    use crate::models::{SearchRequest, ServerSearchResult};
+    use std::sync::atomic::AtomicBool;
     use crate::db::{Database, UpsertMessageInput};
     use crate::models::{Account, AuthMethod, Folder, FolderRole, ProviderKind};
     use std::collections::BTreeMap;
@@ -1173,7 +1426,7 @@ mod tests {
             while let Some(Ok(line)) = lines.next() {
                 let (tag, cmd) = line.split_once(' ').unwrap();
                 let mut reply = String::new();
-                if cmd.starts_with("SELECT") {
+                if cmd.starts_with("SELECT") || cmd.starts_with("EXAMINE") {
                     reply = format!("* {} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n", mailbox.len());
                 } else if let Some(query) = cmd.strip_prefix("UID SEARCH ") {
                     let hits: Vec<String> = mailbox
@@ -1198,7 +1451,11 @@ mod tests {
                         let Some(mid) = mailbox.get(&uid) else {
                             continue;
                         };
-                        if items.contains("BODY.PEEK[]") {
+                        if items.contains("ENVELOPE") {
+                            reply += &format!(
+                                "* 1 FETCH (UID {uid} ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL \"{mid}\"))\r\n"
+                            );
+                        } else if items.contains("BODY.PEEK[]") {
                             let raw = format!("Message-ID: {mid}\r\nSubject: s{uid}\r\n\r\nhi\r\n");
                             reply += &format!(
                                 "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n",
@@ -1342,6 +1599,114 @@ mod tests {
         assert_eq!(find_uid_by_message_id(&mut s, "<dup@x>").unwrap(), None);
         assert_eq!(find_uid_by_message_id(&mut s, "<none@x>").unwrap(), None);
         assert_eq!(find_uid_by_message_id(&mut s, "<a\"\r\n@x>").unwrap(), None);
+    }
+
+    fn search(
+        db: &Database,
+        acc: &Account,
+        folder: &Folder,
+        mailbox: &[(u32, &str)],
+        cancelled: bool,
+    ) -> ServerSearchResult {
+        let req = SearchRequest {
+            query: "word".to_string(),
+            ..Default::default()
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let result = search_folders_with_session(
+            &mut fake_session(mailbox, false),
+            acc,
+            std::slice::from_ref(folder),
+            db,
+            &req,
+            &AtomicBool::new(cancelled),
+            &|ids| seen.borrow_mut().extend_from_slice(ids),
+        )
+        .unwrap();
+        assert_eq!(seen.into_inner(), result.message_ids);
+        result
+    }
+
+    #[test]
+    fn server_search_caches_old_mail_without_moving_the_sync_cursor() {
+        let (db, acc, inbox, _) = setup(3);
+        let cached = add_message(&db, &inbox, 3, "<c@x>");
+        let mailbox = [(1, "<a@x>"), (2, "<b@x>"), (3, "<c@x>")];
+
+        let result = search(&db, &acc, &inbox, &mailbox, false);
+        assert_eq!(result.message_ids.len(), 3);
+        assert!(result.message_ids.contains(&cached));
+        assert!(!result.truncated && result.errors.is_empty());
+        assert_eq!(db.get_folder(&inbox.id).unwrap().unwrap().last_synced_uid, 3);
+
+        // The next sync keeps what the search downloaded, and searching again adds nothing.
+        let mut session = fake_session(&mailbox, false);
+        sync_folder_with_session(&mut session, &acc, &inbox, &db, 100).unwrap();
+        search(&db, &acc, &inbox, &mailbox, false);
+        assert_eq!(db.recent_uids_in_folder(&inbox.id, 10).unwrap().len(), 3);
+
+        assert!(search(&db, &acc, &inbox, &mailbox, true).message_ids.is_empty());
+    }
+
+    #[test]
+    fn server_search_drops_cached_mail_from_an_old_uid_numbering() {
+        let (db, acc, inbox, _) = setup(3);
+        let stale = add_message(&db, &inbox, 1, "<stale@x>");
+        db.set_folder_uid_validity(&inbox.id, 99).unwrap();
+        let result = search(&db, &acc, &inbox, &[(1, "<a@x>")], false);
+        assert_eq!(uid_of(&db, &stale), None);
+        assert_eq!(result.message_ids.len(), 1);
+        let folder = db.get_folder(&inbox.id).unwrap().unwrap();
+        assert_eq!((folder.uid_validity, folder.last_synced_uid), (Some(1), 0));
+    }
+
+    #[test]
+    fn server_search_reports_when_it_stops_at_the_limit() {
+        let (db, acc, inbox, _) = setup(0);
+        let mailbox: Vec<(u32, &str)> = (1..=130).map(|u| (u, "<m@x>")).collect();
+        let result = search(&db, &acc, &inbox, &mailbox, false);
+        assert_eq!(result.message_ids.len(), SEARCH_FOLDER_LIMIT);
+        assert!(result.truncated);
+        // The newest matches win.
+        assert_eq!(db.min_uid_in_folder(&inbox.id).unwrap(), Some(31));
+    }
+
+    #[test]
+    fn all_mail_search_reuses_copies_cached_in_other_folders() {
+        let (db, acc, inbox, _) = setup(3);
+        let all_mail = db
+            .upsert_folder(&acc.id, "All", "All Mail", FolderRole::AllMail, "/")
+            .unwrap();
+        let in_inbox = add_message(&db, &inbox, 3, "<c@x>");
+        let result = search(&db, &acc, &all_mail, &[(8, "<c@x>"), (9, "<old@x>")], false);
+        assert_eq!(result.message_ids.len(), 2);
+        assert!(result.message_ids.contains(&in_inbox));
+        assert_eq!(db.recent_uids_in_folder(&all_mail.id, 10).unwrap(), vec![9]);
+
+        // A copy that slips in anyway is hidden unless All Mail itself is searched.
+        let copy = add_message(&db, &all_mail, 8, "<c@x>");
+        let mut req = SearchRequest {
+            query: "zzz".to_string(),
+            include_ids: vec![copy, in_inbox.clone()],
+            ..Default::default()
+        };
+        let found = db.search_messages(&req).unwrap();
+        assert_eq!(found.iter().map(|m| &m.id).collect::<Vec<_>>(), [&in_inbox]);
+        req.folder_id = Some(all_mail.id);
+        assert_eq!(db.search_messages(&req).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn builds_safe_search_criteria() {
+        let build = |q| build_search_criteria(q, false, false);
+        assert_eq!(build("retromags").unwrap(), "TEXT \"retromags\"");
+        assert_eq!(build("a\" or b\\").unwrap(), "TEXT \"a\" TEXT \"b\"");
+        assert_eq!(build("kjøp").unwrap(), "CHARSET UTF-8 TEXT {5+}\r\nkjøp");
+        assert_eq!(build(" \" "), None);
+        assert_eq!(
+            build_search_criteria("x", true, true).unwrap(),
+            "FLAGGED UNSEEN TEXT \"x\""
+        );
     }
 
     #[test]

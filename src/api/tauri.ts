@@ -20,9 +20,11 @@ import type {
   NewAccountInput,
   RunRulesReport,
   SaveDraftInput,
+  SearchHitsEvent,
   SearchRequest,
   SendEmailInput,
   SendEmailResult,
+  ServerSearchResult,
   SyncReport,
   UpdateRuleInput,
   UpdateStatus,
@@ -102,6 +104,10 @@ export const api = {
     invoke<MessageDetail[]>("get_thread", { messageId }),
   searchMessages: (request: SearchRequest) =>
     invoke<MessageSummary[]>("search_messages", { request }),
+  searchServer: (requestId: string, request: SearchRequest) =>
+    invoke<ServerSearchResult[]>("search_server", { requestId, request }),
+  cancelServerSearch: (requestId: string) =>
+    invoke<void>("cancel_server_search", { requestId }),
   markMessage: (
     messageId: string,
     isRead?: boolean,
@@ -172,6 +178,8 @@ export const api = {
     listen<UpdateStatus>("relay://update-status", (e) => handler(e.payload)),
   onSyncComplete: (handler: (report: SyncReport) => void): Promise<UnlistenFn> =>
     listen<SyncReport>("relay://sync-complete", (e) => handler(e.payload)),
+  onSearchHits: (handler: (event: SearchHitsEvent) => void): Promise<UnlistenFn> =>
+    listen<SearchHitsEvent>("relay://search-hits", (e) => handler(e.payload)),
   onAgyStream: (handler: (event: AgyStreamEvent) => void): Promise<UnlistenFn> =>
     listen<AgyStreamEvent>("relay://agy-stream", (e) => handler(e.payload)),
   openExternal: (url: string) => openUrl(url),

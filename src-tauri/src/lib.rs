@@ -3,6 +3,7 @@ mod updater;
 
 use relay_core::RelayEngine;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -13,6 +14,8 @@ pub struct AppState {
     pub updater: updater::UpdaterState,
     pub sync_notify: Arc<Notify>,
     pub active_agy_requests: Arc<Mutex<HashMap<String, relay_core::agy::AgyCancelHandle>>>,
+    /// Request id and cancel flag of the latest server search.
+    pub active_search: Mutex<Option<(String, Arc<AtomicBool>)>>,
 }
 
 const SYNC_EVENT_NAME: &str = "relay://sync-complete";
@@ -74,6 +77,7 @@ pub fn run() {
                 updater: updater::UpdaterState::new(can_auto_install),
                 sync_notify: sync_notify.clone(),
                 active_agy_requests: Arc::new(Mutex::new(HashMap::new())),
+                active_search: Mutex::new(None),
             });
 
             updater::spawn_update_scheduler(app.handle().clone());
@@ -103,6 +107,8 @@ pub fn run() {
             commands::get_message,
             commands::get_thread,
             commands::search_messages,
+            commands::search_server,
+            commands::cancel_server_search,
             commands::mark_message,
             commands::archive_message,
             commands::move_message,

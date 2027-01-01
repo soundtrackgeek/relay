@@ -174,10 +174,27 @@ export interface MessageFilter {
 export interface SearchRequest {
   query: string;
   account_id?: string;
+  folder_id?: string;
   folder_role?: FolderRole;
+  folder_name?: string;
   unread_only?: boolean;
+  starred_only?: boolean;
+  include_ids?: string[];
   limit?: number;
   offset?: number;
+}
+
+export interface ServerSearchResult {
+  account_email: string;
+  message_ids: string[];
+  folders_searched: number;
+  truncated: boolean;
+  errors: string[];
+}
+
+export interface SearchHitsEvent {
+  request_id: string;
+  message_ids: string[];
 }
 
 export interface AccountSyncResult {

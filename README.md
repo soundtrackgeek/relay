@@ -4,6 +4,7 @@ A fast, lightweight, AI-agent-friendly desktop email client for **Gmail** and **
 
 Relay ships with:
 - A sleek 3-pane desktop GUI (`Relay`) using OS-native TLS (`native-tls`) and Windows Credential Manager (`keyring`).
+- **Full-mailbox search**: instant results from downloaded mail, then matches from the Gmail and Yahoo servers (newest 100 per folder, 400 per account).
 - A shared local SQLite database with **WAL mode** and **FTS5 full-text search** so the GUI, CLI, and MCP server stay fast and work side by side.
 - A standalone CLI (`relay-cli`) with `--json` output and a built-in **MCP stdio server** (`relay-cli mcp`) designed to plug directly into **Antigravity CLI (`agy`)** so you can query your mail with your Gemini Ultra subscription.
 - Automated **GitHub Actions** Windows `.exe` releases and **in-app updates** (checks on startup, every 30 minutes by default — configurable in Settings — plus a manual **Check for Update** button).
@@ -78,6 +79,7 @@ relay-cli sync
 relay-cli summary --json
 relay-cli messages list --folder inbox --unread --limit 10 --json
 relay-cli messages search "invoice" --json
+relay-cli messages search "invoice" --server         # Also search mail not downloaded yet
 relay-cli messages read <message-id>
 relay-cli messages thread <message-id>
 

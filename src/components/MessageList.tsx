@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import type { ServerSearchStatus } from "../hooks/useServerSearch";
 import type { Draft, MessageSummary, SelectedView } from "../types/relay";
 import {
   formatRelativeDate,
@@ -16,12 +17,20 @@ import {
   providerLabel,
 } from "../utils/format";
 
+function serverSearchNote(status: ServerSearchStatus): string | null {
+  if (status.state === "searching") return "Searching all mail on the server…";
+  if (status.errors.length > 0) return "Server search incomplete. Some mail may be missing.";
+  if (status.truncated) return "Many matches. Only the newest from the server are shown.";
+  return null;
+}
+
 interface MessageListProps {
   selectedView: SelectedView;
   messages: MessageSummary[];
   drafts: Draft[];
   selectedMessageId: string | null;
   searchQuery: string;
+  serverSearch: ServerSearchStatus;
   filterMode: "all" | "unread" | "starred";
   isLoading: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -42,6 +51,7 @@ export function MessageList({
   drafts,
   selectedMessageId,
   searchQuery,
+  serverSearch,
   filterMode,
   isLoading,
   searchInputRef,
@@ -56,6 +66,7 @@ export function MessageList({
   onDelete,
 }: MessageListProps) {
   const isDrafts = selectedView.kind === "drafts";
+  const searchNote = searchQuery.trim() ? serverSearchNote(serverSearch) : null;
 
   return (
     <section className="list-pane">
@@ -78,7 +89,7 @@ export function MessageList({
                 onKeyDown={(e) => {
                   if (e.key === "Escape") onSearchChange("");
                 }}
-                placeholder="Search mail (FTS5)…"
+                placeholder="Search mail…"
               />
               {searchQuery && (
                 <button
@@ -102,6 +113,15 @@ export function MessageList({
                 </button>
               ))}
             </div>
+            {searchNote && (
+              <div
+                className="search-note"
+                role="status"
+                title={serverSearch.errors.join("\n") || undefined}
+              >
+                {searchNote}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -155,7 +175,9 @@ export function MessageList({
         ) : messages.length === 0 ? (
           <div className="empty-state" style={{ padding: 24 }}>
             <p>
-              {searchQuery
+              {searchQuery && serverSearch.state === "searching"
+                ? "No downloaded mail matches yet."
+                : searchQuery
                 ? `No results for "${searchQuery}".`
                 : "No messages here yet."}
             </p>
@@ -199,6 +221,9 @@ export function MessageList({
                       />
                       {providerLabel(msg.account_provider)}
                     </span>
+                    {searchQuery.trim() && (
+                      <span className="provider-pill">{msg.folder_name}</span>
+                    )}
                     {msg.has_attachments && <Paperclip size={11} />}
                     {msg.is_starred && (
                       <Star

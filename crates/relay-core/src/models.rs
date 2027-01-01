@@ -311,15 +311,34 @@ pub struct MessageFilter {
     pub offset: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchRequest {
     pub query: String,
     pub account_id: Option<String>,
+    pub folder_id: Option<String>,
     pub folder_role: Option<FolderRole>,
+    pub folder_name: Option<String>,
     #[serde(default)]
     pub unread_only: bool,
+    #[serde(default)]
+    pub starred_only: bool,
+    /// Messages a server search matched. They are merged in even if the local index has no match.
+    #[serde(default)]
+    pub include_ids: Vec<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+/// Outcome of searching one account on its mail server.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerSearchResult {
+    pub account_email: String,
+    /// Local ids of the matches, downloaded into the cache where needed.
+    pub message_ids: Vec<String>,
+    pub folders_searched: usize,
+    /// True when the server had more matches than Relay downloads for one search.
+    pub truncated: bool,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

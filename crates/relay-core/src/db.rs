@@ -201,6 +201,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, date_ts ASC);
             CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(is_read, date_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(is_starred, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_header ON messages(account_id, message_id_header);
             CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -511,6 +512,16 @@ impl Database {
         Ok(())
     }
 
+    /// Record which UID numbering the cached UIDs belong to, leaving the sync cursor alone.
+    pub fn set_folder_uid_validity(&self, folder_id: &str, uid_validity: u32) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE folders SET uid_validity = ?1 WHERE id = ?2",
+            params![uid_validity as i64, folder_id],
+        )?;
+        Ok(())
+    }
+
     pub fn recompute_folder_unread_count(&self, folder_id: &str) -> Result<u64> {
         let conn = self.lock();
         let count: i64 = conn.query_row(
@@ -752,6 +763,36 @@ impl Database {
         Ok(message_id)
     }
 
+    /// Local id of the message with this server UID, if it is cached.
+    pub fn find_message_by_uid(&self, folder_id: &str, uid: u32) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                params![folder_id, uid as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Local id of a cached message with this Message-ID in any folder except All Mail.
+    pub fn find_message_outside_all_mail(
+        &self,
+        account_id: &str,
+        message_id_header: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE m.account_id = ?1 AND m.message_id_header = ?2 AND f.role != 'all_mail'
+                 LIMIT 1",
+                params![account_id, message_id_header],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Lowest known server UID cached for a folder.
     pub fn min_uid_in_folder(&self, folder_id: &str) -> Result<Option<u32>> {
         let conn = self.lock();
@@ -897,43 +938,72 @@ impl Database {
         if trimmed.is_empty() {
             return self.list_messages(&MessageFilter {
                 account_id: req.account_id.clone(),
+                folder_id: req.folder_id.clone(),
                 folder_role: req.folder_role,
+                folder_name: req.folder_name.clone(),
                 unread_only: req.unread_only,
+                starred_only: req.starred_only,
                 limit: req.limit,
                 offset: req.offset,
                 ..Default::default()
             });
         }
 
+        let mut out = self.search_local(trimmed, req)?;
+        if !req.include_ids.is_empty() && req.offset.unwrap_or(0) == 0 {
+            let seen: std::collections::HashSet<String> =
+                out.iter().map(|m| m.id.clone()).collect();
+            let extra: Vec<String> = req
+                .include_ids
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .cloned()
+                .collect();
+            out.extend(self.messages_by_ids(&extra, req)?);
+            out.sort_by_key(|m| std::cmp::Reverse(m.date_ts));
+            out.truncate(search_limit(req));
+        }
+        Ok(out)
+    }
+
+    fn messages_by_ids(&self, ids: &[String], req: &SearchRequest) -> Result<Vec<MessageSummary>> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        for chunk in ids.chunks(500) {
+            let mut sql = format!(
+                "{SUMMARY_SELECT} FROM messages m
+                 JOIN accounts a ON a.id = m.account_id
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE m.id IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let mut args: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            push_search_filters(&mut sql, &mut args, req);
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_message_summary)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn search_local(&self, trimmed: &str, req: &SearchRequest) -> Result<Vec<MessageSummary>> {
         let fts_query = build_fts_query(trimmed);
         let conn = self.lock();
-        let limit = req.limit.unwrap_or(25).min(200);
+        let limit = search_limit(req);
         let offset = req.offset.unwrap_or(0);
 
         if !fts_query.is_empty() {
-            let mut sql = String::from(
-                "SELECT m.id, m.account_id, a.email, a.provider, m.folder_id, f.display_name, f.role,
-                        m.uid, m.message_id_header, m.thread_id, m.subject, m.from_name, m.from_email,
-                        m.to_addrs, m.date_ts, m.date_iso, m.snippet, m.is_read, m.is_starred,
-                        m.is_answered, m.has_attachments, m.size_bytes
-                 FROM messages_fts fts
+            let mut sql = format!(
+                "{SUMMARY_SELECT} FROM messages_fts fts
                  JOIN messages m ON m.rowid = fts.rowid
                  JOIN accounts a ON a.id = m.account_id
                  JOIN folders f ON f.id = m.folder_id
-                 WHERE messages_fts MATCH ?",
+                 WHERE messages_fts MATCH ?"
             );
             let mut args: Vec<Value> = vec![Value::Text(fts_query)];
-            if let Some(ref account_id) = req.account_id {
-                sql.push_str(" AND m.account_id = ?");
-                args.push(Value::Text(account_id.clone()));
-            }
-            if let Some(role) = req.folder_role {
-                sql.push_str(" AND f.role = ?");
-                args.push(Value::Text(role.to_string()));
-            }
-            if req.unread_only {
-                sql.push_str(" AND m.is_read = 0");
-            }
+            push_search_filters(&mut sql, &mut args, req);
             sql.push_str(" ORDER BY bm25(messages_fts), m.date_ts DESC LIMIT ? OFFSET ?");
             args.push(Value::Integer(limit as i64));
             args.push(Value::Integer(offset as i64));
@@ -960,12 +1030,8 @@ impl Database {
 
         // Graceful LIKE fallback (also handles partial substrings and edge-case punctuation).
         let like_pattern = format!("%{}%", trimmed.to_lowercase());
-        let mut sql = String::from(
-            "SELECT m.id, m.account_id, a.email, a.provider, m.folder_id, f.display_name, f.role,
-                    m.uid, m.message_id_header, m.thread_id, m.subject, m.from_name, m.from_email,
-                    m.to_addrs, m.date_ts, m.date_iso, m.snippet, m.is_read, m.is_starred,
-                    m.is_answered, m.has_attachments, m.size_bytes
-             FROM messages m
+        let mut sql = format!(
+            "{SUMMARY_SELECT} FROM messages m
              JOIN accounts a ON a.id = m.account_id
              JOIN folders f ON f.id = m.folder_id
              WHERE (
@@ -974,26 +1040,10 @@ impl Database {
                  lower(m.from_email) LIKE ? OR
                  lower(m.to_addrs) LIKE ? OR
                  lower(m.body_text) LIKE ?
-             )",
+             )"
         );
-        let mut args: Vec<Value> = vec![
-            Value::Text(like_pattern.clone()),
-            Value::Text(like_pattern.clone()),
-            Value::Text(like_pattern.clone()),
-            Value::Text(like_pattern.clone()),
-            Value::Text(like_pattern),
-        ];
-        if let Some(ref account_id) = req.account_id {
-            sql.push_str(" AND m.account_id = ?");
-            args.push(Value::Text(account_id.clone()));
-        }
-        if let Some(role) = req.folder_role {
-            sql.push_str(" AND f.role = ?");
-            args.push(Value::Text(role.to_string()));
-        }
-        if req.unread_only {
-            sql.push_str(" AND m.is_read = 0");
-        }
+        let mut args: Vec<Value> = vec![Value::Text(like_pattern); 5];
+        push_search_filters(&mut sql, &mut args, req);
         sql.push_str(" ORDER BY m.date_ts DESC LIMIT ? OFFSET ?");
         args.push(Value::Integer(limit as i64));
         args.push(Value::Integer(offset as i64));
@@ -1072,11 +1122,14 @@ impl Database {
             .ok_or_else(|| RelayError::NotFound(format!("Message '{message_id}' not found")))?;
         let ids: Vec<String> = {
             let conn = self.lock();
-            let mut stmt = conn.prepare(
-                "SELECT id FROM messages WHERE thread_id = ?1 AND account_id = ?2 ORDER BY date_ts ASC",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE m.thread_id = ?1 AND m.account_id = ?2
+                   AND (m.id = ?3 OR (1=1 {HIDE_ALL_MAIL_COPIES}))
+                 ORDER BY m.date_ts ASC"
+            ))?;
             let rows = stmt.query_map(
-                params![seed.summary.thread_id, seed.summary.account_id],
+                params![seed.summary.thread_id, seed.summary.account_id, message_id],
                 |r| r.get::<_, String>(0),
             )?;
             let mut out = Vec::new();
@@ -1471,6 +1524,48 @@ impl Database {
     }
 }
 
+const SUMMARY_SELECT: &str =
+    "SELECT m.id, m.account_id, a.email, a.provider, m.folder_id, f.display_name, f.role,
+            m.uid, m.message_id_header, m.thread_id, m.subject, m.from_name, m.from_email,
+            m.to_addrs, m.date_ts, m.date_iso, m.snippet, m.is_read, m.is_starred,
+            m.is_answered, m.has_attachments, m.size_bytes";
+
+/// Gmail's All Mail repeats mail from other folders; this hides the repeats.
+const HIDE_ALL_MAIL_COPIES: &str = " AND NOT (f.role = 'all_mail' AND EXISTS (
+    SELECT 1 FROM messages o JOIN folders fo ON fo.id = o.folder_id
+    WHERE o.account_id = m.account_id AND o.message_id_header = m.message_id_header
+      AND fo.role != 'all_mail'))";
+
+fn search_limit(req: &SearchRequest) -> usize {
+    req.limit.unwrap_or(25).min(500)
+}
+
+fn push_search_filters(sql: &mut String, args: &mut Vec<Value>, req: &SearchRequest) {
+    if let Some(ref account_id) = req.account_id {
+        sql.push_str(" AND m.account_id = ?");
+        args.push(Value::Text(account_id.clone()));
+    }
+    if let Some(ref folder_id) = req.folder_id {
+        sql.push_str(" AND m.folder_id = ?");
+        args.push(Value::Text(folder_id.clone()));
+    } else if let Some(role) = req.folder_role {
+        sql.push_str(" AND f.role = ?");
+        args.push(Value::Text(role.to_string()));
+    } else if let Some(ref name) = req.folder_name {
+        sql.push_str(" AND (lower(f.remote_name) = lower(?) OR lower(f.display_name) = lower(?))");
+        args.push(Value::Text(name.clone()));
+        args.push(Value::Text(name.clone()));
+    } else {
+        sql.push_str(HIDE_ALL_MAIL_COPIES);
+    }
+    if req.unread_only {
+        sql.push_str(" AND m.is_read = 0");
+    }
+    if req.starred_only {
+        sql.push_str(" AND m.is_starred = 1");
+    }
+}
+
 /// Converts arbitrary user/agent search input into a safe SQLite FTS5 MATCH expression.
 /// Quotes tokens containing punctuation (like `alice@gmail.com` or `INV-2026`) so FTS5
 /// never raises syntax errors on email addresses, hyphens, colons, or unmatched quotes.
@@ -1715,7 +1810,7 @@ mod tests {
                 folder_role: None,
                 unread_only: false,
                 limit: Some(10),
-                offset: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(res_email.len(), 2);
@@ -1728,7 +1823,7 @@ mod tests {
                 folder_role: None,
                 unread_only: true,
                 limit: Some(10),
-                offset: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(res_inv.len(), 1);
@@ -1742,7 +1837,7 @@ mod tests {
                 folder_role: None,
                 unread_only: false,
                 limit: Some(10),
-                offset: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(res_cafe.len(), 2);
@@ -1755,7 +1850,7 @@ mod tests {
                 folder_role: None,
                 unread_only: false,
                 limit: Some(10),
-                offset: None,
+                ..Default::default()
             })
             .unwrap();
 

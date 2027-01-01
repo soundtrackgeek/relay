@@ -8,7 +8,7 @@ use crate::models::{
     AppSettings, AttachmentData, AuthMethod, CreateRuleInput, Draft, EmailRule, Folder,
     FolderRole, InboxSummary, MailboxStats, MessageDetail, MessageFilter, MessageSummary,
     NewAccountInput, ProviderKind, RuleMatchPreview, RunRulesReport, SaveDraftInput,
-    SearchRequest, SendEmailInput, SendEmailResult, SyncReport, UpdateRuleInput,
+    SearchRequest, SendEmailInput, SendEmailResult, ServerSearchResult, SyncReport, UpdateRuleInput,
 };
 use crate::oauth;
 use crate::providers::{classify_folder_role, clean_display_name, preset_for};
@@ -19,6 +19,7 @@ use crate::secrets::{
 use crate::smtp_client;
 use chrono::Utc;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -1133,6 +1134,61 @@ impl RelayEngine {
         self.db.search_messages(&req)
     }
 
+    /// Search the mail servers, in parallel across accounts, and cache what they find.
+    /// `on_hits` receives local message ids as folders complete; pass the collected ids back
+    /// through `SearchRequest::include_ids` to list them.
+    pub async fn search_server(
+        &self,
+        req: SearchRequest,
+        cancelled: Arc<AtomicBool>,
+        on_hits: impl Fn(&[String]) + Clone + Send + 'static,
+    ) -> Result<Vec<ServerSearchResult>> {
+        let accounts = match req.account_id {
+            Some(ref sel) => vec![self.resolve_account(sel)?],
+            None => self.db.list_accounts()?,
+        };
+        let mut tasks = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            let engine = self.clone();
+            let req = req.clone();
+            let cancelled = cancelled.clone();
+            let on_hits = on_hits.clone();
+            let email = account.email.clone();
+            let task = tokio::spawn(async move {
+                let folders = folders_to_search(engine.db.list_folders(Some(&account.id))?, &req);
+                if folders.is_empty() {
+                    return Ok(ServerSearchResult {
+                        account_email: account.email,
+                        ..Default::default()
+                    });
+                }
+                let secret = engine.resolve_auth_secret(&account).await?;
+                tokio::task::spawn_blocking(move || {
+                    imap_client::search_folders_blocking(
+                        &account, &secret, &folders, &engine.db, &req, &cancelled, &on_hits,
+                    )
+                })
+                .await
+                .map_err(|e| RelayError::Other(e.to_string()))?
+            });
+            tasks.push((email, task));
+        }
+
+        let mut results = Vec::with_capacity(tasks.len());
+        for (account_email, task) in tasks {
+            let outcome: Result<ServerSearchResult> = task
+                .await
+                .unwrap_or_else(|e| Err(RelayError::Other(e.to_string())));
+            // One unreachable account must not hide the others' results.
+            results.push(outcome.unwrap_or_else(|e| ServerSearchResult {
+                account_email,
+                errors: vec![e.to_string()],
+                ..Default::default()
+            }));
+        }
+        Ok(results)
+    }
+
     pub fn get_message(&self, message_id: &str) -> Result<MessageDetail> {
         self.db
             .get_message_detail(message_id)?
@@ -1237,6 +1293,10 @@ impl RelayEngine {
             .db
             .get_folder(&msg.summary.folder_id)?
             .ok_or_else(|| RelayError::NotFound("Folder not found".to_string()))?;
+        if folder.role == FolderRole::AllMail {
+            // Mail Relay only knows from All Mail is in no other folder, so it is already archived.
+            return Ok(());
+        }
         let archive_folder = self
             .db
             .find_folder_by_role(&account.id, FolderRole::Archive)?;
@@ -1542,6 +1602,36 @@ impl RelayEngine {
     }
 }
 
+/// Folders a server search has to visit, most useful first.
+fn folders_to_search(mut folders: Vec<Folder>, req: &SearchRequest) -> Vec<Folder> {
+    if let Some(ref id) = req.folder_id {
+        folders.retain(|f| f.id == *id);
+    } else if let Some(role) = req.folder_role {
+        folders.retain(|f| f.role == role);
+    } else if let Some(ref name) = req.folder_name {
+        let name = name.to_lowercase();
+        folders.retain(|f| {
+            f.remote_name.to_lowercase() == name || f.display_name.to_lowercase() == name
+        });
+    } else if folders.iter().any(|f| f.role == FolderRole::AllMail) {
+        // Gmail's All Mail holds everything except Spam and Trash. Inbox goes first so that inbox
+        // mail is cached as such and can still be archived.
+        folders.retain(|f| {
+            matches!(
+                f.role,
+                FolderRole::Inbox | FolderRole::AllMail | FolderRole::Spam | FolderRole::Trash
+            )
+        });
+    }
+    folders.sort_by_key(|f| match f.role {
+        FolderRole::Inbox => 0,
+        FolderRole::AllMail | FolderRole::Archive => 1,
+        FolderRole::Custom => 3,
+        _ => 2,
+    });
+    folders
+}
+
 fn uid_pending_error() -> RelayError {
     RelayError::Imap(
         "This message was just moved and the server has not confirmed its new location yet. Sync and try again."
@@ -1632,6 +1722,41 @@ mod tests {
                 attachments: vec![],
             })
             .unwrap()
+    }
+
+    #[test]
+    fn server_search_picks_the_folders_it_needs() {
+        let (engine, dir) = setup(ProviderKind::Gmail);
+        for (name, role) in [
+            ("Work", FolderRole::Custom),
+            ("Spam", FolderRole::Spam),
+            ("Sent", FolderRole::Sent),
+            ("INBOX", FolderRole::Inbox),
+        ] {
+            engine.db.upsert_folder("acc-1", name, name, role, "/").unwrap();
+        }
+        let names = |req: &SearchRequest| -> Vec<String> {
+            folders_to_search(engine.db.list_folders(None).unwrap(), req)
+                .into_iter()
+                .map(|f| f.remote_name)
+                .collect()
+        };
+        let everywhere = SearchRequest::default();
+        let found = names(&everywhere);
+        assert_eq!(found.len(), 4);
+        assert_eq!((found[0].as_str(), found[3].as_str()), ("INBOX", "Work"));
+
+        engine
+            .db
+            .upsert_folder("acc-1", "All", "All", FolderRole::AllMail, "/")
+            .unwrap();
+        assert_eq!(names(&everywhere), ["INBOX", "All", "Spam"]);
+        let one = SearchRequest {
+            folder_name: Some("work".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(names(&one), ["Work"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // No password is stored, so anything that got past the guards would fail with an Auth error.

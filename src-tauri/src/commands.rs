@@ -4,13 +4,16 @@ use relay_core::{
     agy::AgyCancelHandle, oauth, Account, AccountSyncResult, AccountWithStats, AgyChatReply,
     AgyStatus, AppSettings, CreateRuleInput, Draft, EmailRule, Folder, MessageDetail,
     MessageFilter, MessageSummary, NewAccountInput, RunRulesReport, SaveDraftInput, SearchRequest,
-    SendEmailInput, SendEmailResult, SyncReport, UpdateRuleInput,
+    SendEmailInput, SendEmailResult, ServerSearchResult, SyncReport, UpdateRuleInput,
 };
 use serde::Serialize;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 
+const SEARCH_HITS_EVENT: &str = "relay://search-hits";
 const AGY_STREAM_EVENT: &str = "relay://agy-stream";
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,6 +286,52 @@ pub fn search_messages(
         .engine
         .search_messages(request)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SearchHits {
+    request_id: String,
+    message_ids: Vec<String>,
+}
+
+/// Search the mail servers. Only one search runs at a time: starting another cancels it.
+#[tauri::command]
+pub async fn search_server(
+    request_id: String,
+    request: SearchRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ServerSearchResult>, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Ok(mut active) = state.active_search.lock() {
+        if let Some((_, previous)) = active.replace((request_id.clone(), cancelled.clone())) {
+            previous.store(true, Ordering::Relaxed);
+        }
+    }
+    state
+        .engine
+        .search_server(request, cancelled, move |ids| {
+            let _ = app.emit(
+                SEARCH_HITS_EVENT,
+                SearchHits {
+                    request_id: request_id.clone(),
+                    message_ids: ids.to_vec(),
+                },
+            );
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_server_search(request_id: String, state: State<'_, AppState>) {
+    if let Ok(active) = state.active_search.lock() {
+        if let Some((id, cancelled)) = active.as_ref() {
+            if *id == request_id {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[tauri::command]
