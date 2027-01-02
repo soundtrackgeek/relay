@@ -439,6 +439,8 @@ fn search_folders_with_session<T: Read + Write>(
     else {
         return Ok(result);
     };
+    let dedupe_all_mail =
+        req.folder_id.is_none() && req.folder_role.is_none() && req.folder_name.is_none();
     let mut budget = SEARCH_ACCOUNT_LIMIT;
 
     for folder in folders {
@@ -447,7 +449,16 @@ fn search_folders_with_session<T: Read + Write>(
         }
         let mut hits = FolderHits::default();
         let outcome = search_folder(
-            session, account, folder, db, &criteria, cancelled, &mut budget, &mut hits, on_hits,
+            session,
+            account,
+            folder,
+            db,
+            &criteria,
+            dedupe_all_mail,
+            cancelled,
+            &mut budget,
+            &mut hits,
+            on_hits,
         );
         result.message_ids.append(&mut hits.ids);
         result.truncated |= hits.truncated;
@@ -508,6 +519,7 @@ fn search_folder<T: Read + Write>(
     folder: &Folder,
     db: &Database,
     criteria: &str,
+    dedupe_all_mail: bool,
     cancelled: &AtomicBool,
     budget: &mut usize,
     hits: &mut FolderHits,
@@ -547,8 +559,10 @@ fn search_folder<T: Read + Write>(
                 None => missing.push(uid),
             }
         }
-        if folder.role == FolderRole::AllMail && !missing.is_empty() {
-            // Most of All Mail is also in another folder; don't download those again.
+        if dedupe_all_mail && folder.role == FolderRole::AllMail && !missing.is_empty() {
+            // In global searches, most of All Mail is also in another folder; reuse those copies
+            // instead of downloading them again. Folder-scoped All Mail searches keep their own
+            // copies so the local folder filter does not drop hits cached in Inbox.
             for (uid, header) in fetch_message_id_headers(session, &missing)? {
                 if let Some(id) = db.find_message_outside_all_mail(&account.id, &header)? {
                     found.push(id);
@@ -1601,6 +1615,29 @@ mod tests {
         assert_eq!(find_uid_by_message_id(&mut s, "<a\"\r\n@x>").unwrap(), None);
     }
 
+    fn search_with_request(
+        db: &Database,
+        acc: &Account,
+        folder: &Folder,
+        mailbox: &[(u32, &str)],
+        req: &SearchRequest,
+        cancelled: bool,
+    ) -> ServerSearchResult {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let result = search_folders_with_session(
+            &mut fake_session(mailbox, false),
+            acc,
+            std::slice::from_ref(folder),
+            db,
+            req,
+            &AtomicBool::new(cancelled),
+            &|ids| seen.borrow_mut().extend_from_slice(ids),
+        )
+        .unwrap();
+        assert_eq!(seen.into_inner(), result.message_ids);
+        result
+    }
+
     fn search(
         db: &Database,
         acc: &Account,
@@ -1612,19 +1649,7 @@ mod tests {
             query: "word".to_string(),
             ..Default::default()
         };
-        let seen = std::cell::RefCell::new(Vec::new());
-        let result = search_folders_with_session(
-            &mut fake_session(mailbox, false),
-            acc,
-            std::slice::from_ref(folder),
-            db,
-            &req,
-            &AtomicBool::new(cancelled),
-            &|ids| seen.borrow_mut().extend_from_slice(ids),
-        )
-        .unwrap();
-        assert_eq!(seen.into_inner(), result.message_ids);
-        result
+        search_with_request(db, acc, folder, mailbox, &req, cancelled)
     }
 
     #[test]
@@ -1694,6 +1719,80 @@ mod tests {
         assert_eq!(found.iter().map(|m| &m.id).collect::<Vec<_>>(), [&in_inbox]);
         req.folder_id = Some(all_mail.id);
         assert_eq!(db.search_messages(&req).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn all_mail_scoped_search_caches_uncached_copy_even_when_in_inbox() {
+        let (db, acc, inbox, _) = setup(3);
+        let all_mail = db
+            .upsert_folder(&acc.id, "All", "All Mail", FolderRole::AllMail, "/")
+            .unwrap();
+        let in_inbox = add_message(&db, &inbox, 3, "<c@x>");
+        let in_inbox_role = add_message(&db, &inbox, 4, "<d@x>");
+        let in_inbox_name = add_message(&db, &inbox, 5, "<e@x>");
+
+        // Searching specifically inside All Mail by folder_id must not reuse the Inbox id;
+        // otherwise the local All Mail filter drops the hit when merging include_ids.
+        let mut req = SearchRequest {
+            query: "zzz".to_string(),
+            folder_id: Some(all_mail.id.clone()),
+            ..Default::default()
+        };
+        let result = search_with_request(
+            &db,
+            &acc,
+            &all_mail,
+            &[(8, "<c@x>"), (9, "<old@x>")],
+            &req,
+            false,
+        );
+        assert_eq!(result.message_ids.len(), 2);
+        assert!(!result.message_ids.contains(&in_inbox));
+        let mut cached_uids = db.recent_uids_in_folder(&all_mail.id, 10).unwrap();
+        cached_uids.sort_unstable();
+        assert_eq!(cached_uids, vec![8, 9]);
+
+        req.include_ids = result.message_ids.clone();
+        let found = db.search_messages(&req).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|m| m.folder_id == all_mail.id));
+
+        // Global search still hides the All Mail copy when Inbox has the same Message-ID.
+        let global = db
+            .search_messages(&SearchRequest {
+                query: "zzz".to_string(),
+                include_ids: [vec![in_inbox.clone()], result.message_ids].concat(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(global.len(), 2);
+        assert!(global.iter().any(|m| m.id == in_inbox));
+        assert!(global
+            .iter()
+            .any(|m| m.folder_id == all_mail.id && m.uid == 9));
+
+        // Scoping by folder_role or folder_name behaves the same way.
+        let mut by_role = SearchRequest {
+            query: "zzz".to_string(),
+            folder_role: Some(FolderRole::AllMail),
+            ..Default::default()
+        };
+        let role_res = search_with_request(&db, &acc, &all_mail, &[(10, "<d@x>")], &by_role, false);
+        assert_eq!(role_res.message_ids.len(), 1);
+        assert!(!role_res.message_ids.contains(&in_inbox_role));
+        by_role.include_ids = role_res.message_ids;
+        assert_eq!(db.search_messages(&by_role).unwrap().len(), 1);
+
+        let mut by_name = SearchRequest {
+            query: "zzz".to_string(),
+            folder_name: Some("All Mail".to_string()),
+            ..Default::default()
+        };
+        let name_res = search_with_request(&db, &acc, &all_mail, &[(11, "<e@x>")], &by_name, false);
+        assert_eq!(name_res.message_ids.len(), 1);
+        assert!(!name_res.message_ids.contains(&in_inbox_name));
+        by_name.include_ids = name_res.message_ids;
+        assert_eq!(db.search_messages(&by_name).unwrap().len(), 1);
     }
 
     #[test]
